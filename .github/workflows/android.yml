@@ -12,8 +12,8 @@ jobs:
       run:
         working-directory: mobile
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@v6
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
@@ -22,10 +22,16 @@ jobs:
           channel: stable
           cache: true
       - run: bash setup.sh
-      - run: flutter analyze --no-fatal-infos
+      - name: Analyze Dart
+        shell: bash
+        run: |
+          flutter analyze --no-fatal-infos 2>&1 | tee /tmp/analysis.log || {
+            grep -Ei 'error|warning|lib/|test/' /tmp/analysis.log | head -15 | sed 's/^/::error::/'
+            exit 1
+          }
       - run: flutter test
       - run: flutter build apk --debug
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: Holy-Word-Android
           path: mobile/build/app/outputs/flutter-apk/app-debug.apk
