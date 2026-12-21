@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:video_player/video_player.dart';
+import 'package:url_launcher/url_launcher.dart';
 import 'package:uuid/uuid.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
@@ -36,13 +37,14 @@ void main() => runApp(
 );
 
 class Studio extends StatefulWidget {
-  const Studio({super.key});
+  const Studio({super.key, this.api});
+  final StudioApi? api;
   @override
   State<Studio> createState() => _StudioState();
 }
 
 class _StudioState extends State<Studio> {
-  final api = StudioApi();
+  late final api = widget.api ?? StudioApi();
   final fields = {
     'name': 'Holy Word',
     'handle': '@holyword_2023',
@@ -55,7 +57,10 @@ class _StudioState extends State<Studio> {
   int step = 0, index = 0;
   Data? project;
   String method = 'AI clipping', length = '20–45 seconds', count = '5';
-  bool cloud = false;
+  bool youtube = true;
+  String? sourceError;
+  bool get fromAudio =>
+      !youtube && source != null && fields['transcript']!.text.trim().isEmpty;
   SoundScan? audio;
   String? scannedLanguage;
   Data? reviewing;
@@ -143,9 +148,14 @@ class _StudioState extends State<Studio> {
     }
     await player?.dispose();
     player = next;
+    if (step == 0) {
+      if (source != null || youtube) fields['transcript']!.clear();
+      fields['url']!.clear();
+      youtube = false;
+      sourceError = null;
+    }
     source = path;
     audio = null;
-    cloud = false;
     files.clear();
     next.addListener(() {
       if (!next.value.isPlaying) return;
@@ -166,17 +176,24 @@ class _StudioState extends State<Studio> {
       for (final k in ['name', 'handle', 'audience']) k: fields[k]!.text.trim(),
       'language': language,
     };
-    final url = fields['url']!.text.trim(),
+    final url = youtube ? fields['url']!.text.trim() : '',
         text = fields['transcript']!.text.trim();
-    final fromAudio = cloud && source != null && text.isEmpty && url.isEmpty;
-    if (!fromAudio && text.isEmpty && url.isEmpty)
+    if (profile.values.any((value) => value.isEmpty) ||
+        !profile['handle']!.startsWith('@'))
       throw Exception(
-        'Paste captions or a YouTube link, or enable cloud transcription for local video.',
+        'Complete the ministry profile and include @ in the handle.',
       );
-    if (duration > 28800)
-      throw Exception('Choose a source of up to eight hours.');
+    if (text.isEmpty && url.isEmpty && !fromAudio)
+      throw Exception(
+        youtube
+            ? 'Enter a public video link or use the original file.'
+            : 'Choose a video with a spoken audio track.',
+      );
+    final local = !youtube && source != null;
+    if (local && (duration <= 0 || duration > 28800))
+      throw Exception('Choose a playable recording of up to eight hours.');
     final ai = method == 'AI clipping';
-    if (source != null &&
+    if (local &&
         (ai || fromAudio) &&
         (audio == null ||
             scannedLanguage != language ||
@@ -192,7 +209,13 @@ class _StudioState extends State<Studio> {
       scannedLanguage = language;
     }
     progress(
-      ai ? 'Scoring hooks, context and payoffs…' : 'Finding sentence cuts…',
+      url.isNotEmpty && text.isEmpty
+          ? (ai
+                ? 'Checking captions and analyzing the recording…'
+                : 'Checking YouTube captions…')
+          : ai
+          ? 'Scoring hooks, context and payoffs…'
+          : 'Finding sentence cuts…',
     );
     final data = await api.request('analyze-transcript', {
       'profile': profile,
@@ -203,10 +226,20 @@ class _StudioState extends State<Studio> {
       'count': int.parse(count),
       'focus': fields['focus']!.text.trim(),
       if (fromAudio) 'words': audio!.words,
-      if (audio != null && ai) 'levels': audio!.levels,
-      if (duration > 0) 'duration': duration,
+      if (local && audio != null && ai) 'levels': audio!.levels,
+      if (local) 'duration': duration,
     });
-    final name = url.isNotEmpty ? url : source?.split('/').last ?? 'Transcript';
+    final String name = url.isNotEmpty
+        ? data['sourceUrl'] ?? url
+        : (local ? source!.split('/').last : 'Transcript');
+    // Never render a link analysis against a previous local source.
+    if (!local) {
+      await player?.dispose();
+      player = null;
+      source = null;
+      audio = null;
+    }
+    if (!mounted) return;
     project = {
       'id': const Uuid().v4(),
       'source': name.length > 180 ? name.substring(0, 180) : name,
@@ -273,17 +306,30 @@ class _StudioState extends State<Studio> {
     player = null;
     source = null;
     audio = null;
-    cloud = false;
+    sourceError = null;
+    youtube = youtubeMoment(item['source'], 0) != null;
     images.clear();
     files.clear();
     for (final k in fields.keys) {
       fields[k]!.text = item['profile'][k] ?? '';
     }
+    if (youtube) fields['url']!.text = item['source'];
     language = item['profile']['language'];
     project = item;
     dirty = false;
     mode = 'Saved project · attach the same video to render';
     move(1);
+  }
+
+  Uri? linkFor(Data c) => youtubeMoment(project!['source'], c['startTime']);
+  Future<void> openMoment(Data c) async {
+    final uri = linkFor(c);
+    if (uri == null ||
+        !await launchUrl(uri, mode: LaunchMode.externalApplication)) {
+      throw Exception(
+        'Could not open YouTube. Attach the original video to preview.',
+      );
+    }
   }
 
   Future<void> watch(Data c) async {
@@ -316,19 +362,22 @@ class _StudioState extends State<Studio> {
     }
   }
 
-  Future<void> export() async {
+  String? get exportIssue {
+    if (chosen.isEmpty) return 'Select at least one clip.';
+    if (source == null || player == null)
+      return 'Choose the original video to render on this device.';
     if (overlaps(chosen))
-      throw Exception(
-        'Selected clips overlap. Adjust the timing or deselect a clip.',
-      );
-    if (source == null ||
-        chosen.isEmpty ||
-        chosen.any(
-          (c) => c['endTime'] > duration + .05 || c['hookText'].trim().isEmpty,
-        ))
-      throw Exception(
-        'Attach a matching video and check hook text and end times.',
-      );
+      return 'Selected clips overlap. Adjust the cuts in the editor.';
+    if (chosen.any(
+      (c) => c['endTime'] > duration + .05 || c['hookText'].trim().isEmpty,
+    ))
+      return 'Check hook text and ensure each cut fits the original recording.';
+    return null;
+  }
+
+  Future<void> export() async {
+    final issue = exportIssue;
+    if (issue != null) throw Exception(issue);
     files.clear();
     final dir = await (await getTemporaryDirectory()).createTemp('holyword');
     final zip = ZipFileEncoder()..create('${dir.path}/HolyWord.zip');
@@ -372,7 +421,11 @@ class _StudioState extends State<Studio> {
         label: Text(text),
       );
   Widget input(String k, String label, {int lines = 1}) => TextField(
+    key: ValueKey(k),
     controller: fields[k],
+    onChanged: (k == 'transcript' || k == 'url')
+        ? (_) => setState(() => sourceError = null)
+        : null,
     maxLines: lines,
     decoration: InputDecoration(labelText: label),
   );
@@ -395,8 +448,10 @@ class _StudioState extends State<Studio> {
     onPressed: () => run('Opening video', pick),
     icon: const Icon(Icons.video_file_outlined),
     label: Text(
-      source == null
-          ? 'Attach local video'
+      source == null || (youtube && step == 0)
+          ? (youtube && step == 0
+                ? 'Use the video file instead'
+                : 'Attach local video')
           : 'Replace video · ${duration.toStringAsFixed(1)} s',
     ),
   );
@@ -441,22 +496,43 @@ class _StudioState extends State<Studio> {
       'Tamil',
       'Malayalam',
     ], (v) => language = v),
-    title('Source'),
-    attach(),
-    input('url', 'YouTube link (optional)'),
-    input('transcript', 'Transcript or timed captions', lines: 5),
-    if (source != null)
-      SwitchListTile(
-        contentPadding: EdgeInsets.zero,
-        title: const Text('Use cloud transcription'),
-        subtitle: const Text(
-          'With no captions or link, send audio to the studio and speech provider in 90-second parts.',
-        ),
-        value: cloud,
-        onChanged: (v) => setState(() => cloud = v),
+    title('Video source'),
+    SegmentedButton<bool>(
+      segments: const [
+        ButtonSegment(value: true, label: Text('YouTube')),
+        ButtonSegment(value: false, label: Text('On device')),
+      ],
+      selected: {youtube},
+      onSelectionChanged: (value) => setState(() {
+        if (youtube != value.single) fields['transcript']!.clear();
+        youtube = value.single;
+        sourceError = null;
+      }),
+    ),
+    if (youtube) ...[
+      input('url', 'YouTube video or livestream URL'),
+      Text(
+        method == 'AI clipping'
+            ? 'Use a public video or a finished livestream. If captions are unavailable, Gemini analyzes the recording from its public link.'
+            : 'Basic uses public captions. Choose AI clipping for a recording without captions.',
       ),
-    const Text(
-      'Video stays on your phone. Analysis uses your transcript, ministry profile and available volume levels. YouTube links use public captions.',
+    ],
+    if (sourceError != null)
+      Text(
+        sourceError!,
+        style: TextStyle(color: Theme.of(context).colorScheme.error),
+      ),
+    if (sourceError == null || !youtube) attach(),
+    if (youtube)
+      const Text(
+        'Open highlights on YouTube. MP4 export uses the original file on this device.',
+      ),
+    ExpansionTile(
+      key: ValueKey('captions-$youtube'),
+      tilePadding: EdgeInsets.zero,
+      title: const Text('Optional transcript or captions'),
+      subtitle: const Text('Pasted text overrides automatic transcription.'),
+      children: [input('transcript', 'Transcript, SRT or WebVTT', lines: 4)],
     ),
     title('Clip selection'),
     menu('Method', method, [
@@ -490,17 +566,38 @@ class _StudioState extends State<Studio> {
           ? 'Gemini looks for complete ideas. Scores of 70 or more are recommended. Scores from 55 to 69 need review.'
           : 'Basic mode uses sentence boundaries without AI scores. Include at least three thoughts.',
     ),
+    if (fromAudio)
+      const Text(
+        'Tapping the button sends audio in 90-second sections to the studio server and its speech provider for transcription. The video stays on your phone.',
+      ),
     button(
-      'Find peak moments',
+      fromAudio ? 'Transcribe audio and find clips' : 'Find peak moments',
       Icons.auto_awesome,
       () => run('Finding moments', () async {
-        if (await discard()) await analyze();
+        if (!await discard()) return;
+        sourceError = null;
+        try {
+          await analyze();
+        } catch (error) {
+          if (!mounted) return;
+          sourceError = error.toString().replaceFirst('Exception: ', '');
+          message(sourceError!);
+        }
       }),
     ),
+    if (sourceError != null && youtube) attach(),
   ];
   List<Widget> moments() => [
     title('Peak moments'),
     Text(mode),
+    if (player == null)
+      const Text(
+        'Attach the original recording to export MP4s. Selections and edits are preserved.',
+      ),
+    if (player != null && clips.any((c) => c['endTime'] > duration + .05))
+      const Text(
+        'Some cuts exceed the duration of this file. Choose the full recording.',
+      ),
     TextButton(
       onPressed: () {
         final all = chosen.length == clips.length;
@@ -518,7 +615,12 @@ class _StudioState extends State<Studio> {
         clip: c,
         words: project!['words'],
         toggle: (v) => modify(c, 'selected', v),
-        watch: player == null ? null : () => watch(c),
+        remote: player == null,
+        watch: player != null
+            ? () => watch(c)
+            : linkFor(c) == null
+            ? null
+            : () => run('Opening YouTube', () => openMoment(c)),
       ),
     button(
       'Edit selected (${chosen.length})',
@@ -626,7 +728,14 @@ class _StudioState extends State<Studio> {
         ],
       ),
       attach(),
-      if (player != null) preview(c, player!),
+      if (player != null)
+        preview(c, player!)
+      else if (linkFor(c) != null)
+        TextButton.icon(
+          onPressed: () => run('Opening YouTube', () => openMoment(c)),
+          icon: const Icon(Icons.open_in_new),
+          label: const Text('Open at clip start on YouTube'),
+        ),
       for (final k in ['startTime', 'endTime'])
         Row(
           children: [
@@ -780,6 +889,8 @@ class _StudioState extends State<Studio> {
                         2 => editor(),
                         _ => [
                           title('Export queue'),
+                          attach(),
+                          if (exportIssue != null) Text(exportIssue!),
                           for (final c in chosen) Text(c['topic']),
                           const Text(
                             'Keep the app open. Clips render one at a time at 720 × 1280.',
@@ -787,7 +898,9 @@ class _StudioState extends State<Studio> {
                           button(
                             'Render clips',
                             Icons.movie_creation_outlined,
-                            () => run('Preparing', export),
+                            exportIssue != null
+                                ? null
+                                : () => run('Preparing', export),
                           ),
                           if (files.isNotEmpty)
                             const Text(

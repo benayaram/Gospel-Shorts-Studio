@@ -10,11 +10,13 @@ class MomentCard extends StatelessWidget {
     required this.words,
     required this.toggle,
     required this.watch,
+    this.remote = false,
   });
   final Data clip;
   final List words;
   final ValueChanged<bool> toggle;
   final VoidCallback? watch;
+  final bool remote;
   @override
   Widget build(BuildContext context) {
     final scores = clip['scores'] as Data?;
@@ -102,7 +104,9 @@ class MomentCard extends StatelessWidget {
               TextButton.icon(
                 onPressed: watch,
                 icon: const Icon(Icons.play_circle_outline),
-                label: const Text('Preview cut'),
+                label: Text(
+                  remote ? 'Open at clip start on YouTube' : 'Preview cut',
+                ),
               ),
           ],
         ),

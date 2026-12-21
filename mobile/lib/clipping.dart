@@ -1,5 +1,6 @@
 import 'dart:io';
 import 'dart:math';
+import 'dart:typed_data';
 import 'package:ffmpeg_kit_flutter_new/ffmpeg_kit.dart';
 import 'package:ffmpeg_kit_flutter_new/return_code.dart';
 import 'package:path_provider/path_provider.dart';
@@ -61,6 +62,25 @@ List<double> readLevels(String log) =>
       return value.isFinite ? value.clamp(-120, 12).toDouble() : -120.0;
     }).toList();
 
+// A bounded PCM16 view prevents packet rounding at 90 s exceeding the API limit.
+Uint8List speechSection(Uint8List bytes) => Uint8List.sublistView(
+  bytes,
+  0,
+  min(bytes.lengthInBytes ~/ 2, 90 * 16000) * 2,
+);
+
+Uri? youtubeMoment(String source, num seconds) {
+  final id = RegExp(
+    r'^https://www\.youtube\.com/watch\?v=([\w-]{11})$',
+  ).firstMatch(source)?.group(1);
+  if (id == null || !seconds.isFinite || seconds < 0 || seconds > 28800)
+    return null;
+  return Uri.https('www.youtube.com', '/watch', {
+    'v': id,
+    't': '${seconds.floor()}s',
+  });
+}
+
 class SoundScan {
   final List<double> levels = [];
   final List<Data> words = [];
@@ -96,6 +116,7 @@ Future<SoundScan> scanAudio(
             ? 'Transcribing part ${offset ~/ 90 + 1} of ${(duration / 90).ceil()}'
             : 'Checking audio energy…',
       );
+      final trim = cloud ? 'atrim=end_sample=1440000,' : '';
       final session = await FFmpegKit.executeWithArguments([
         '-y',
         if (cloud) ...['-ss', '$offset'],
@@ -108,13 +129,13 @@ Future<SoundScan> scanAudio(
         '-ar',
         '16000',
         '-af',
-        'aresample=16000,asetnsamples=n=16000:p=0,astats=metadata=1:reset=1,ametadata=print:key=lavfi.astats.Overall.RMS_level:file=${rms.path}',
+        'aresample=16000,${trim}asetnsamples=n=16000:p=0,astats=metadata=1:reset=1,ametadata=print:key=lavfi.astats.Overall.RMS_level:file=${rms.path}',
         if (cloud) ...['-f', 's16le', audio.path] else ...['-f', 'null', '-'],
       ]);
       if (!ReturnCode.isSuccess(await session.getReturnCode())) {
         if (!cloud) return scan;
         throw Exception(
-          'Could not decode audio. Paste timed captions instead.',
+          'Could not read the audio track. Choose a video with sound.',
         );
       }
       if (await rms.exists()) {
@@ -126,16 +147,16 @@ Future<SoundScan> scanAudio(
         await rms.delete();
       }
       if (!cloud) break;
-      final bytes = await audio.readAsBytes();
+      final bytes = speechSection(await audio.readAsBytes());
       await audio.delete();
-      if (bytes.isEmpty) continue;
+      if (bytes.every((sample) => sample == 0)) continue;
       final result = await api.transcribe(bytes, language);
       scan.engine = result['engine'];
       scan.append(result['words'], offset, duration);
     }
     if (cloud && scan.words.isEmpty)
       throw Exception(
-        'No speech detected. Paste captions or check the source.',
+        'No speech detected. Check the language and audio track.',
       );
     return scan;
   } finally {

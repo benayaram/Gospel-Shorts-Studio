@@ -23,7 +23,7 @@ class StudioApi {
         await (body == null
                 ? client.get(uri, headers: headers)
                 : client.post(uri, headers: headers, body: jsonEncode(body)))
-            .timeout(const Duration(seconds: 100));
+            .timeout(const Duration(seconds: 120));
     return decode(response);
   }
 
@@ -37,7 +37,7 @@ class StudioApi {
           body: bytes,
           headers: {'Content-Type': 'application/octet-stream'},
         )
-        .timeout(const Duration(seconds: 100));
+        .timeout(const Duration(seconds: 120));
     return decode(response) as Data;
   }
 

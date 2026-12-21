@@ -29,7 +29,13 @@ jobs:
             grep -Ei 'error|warning|lib/|test/' /tmp/analysis.log | head -15 | sed 's/^/::error::/'
             exit 1
           }
-      - run: flutter test
+      - name: Test clipping and studio flow
+        shell: bash
+        run: |
+          flutter test --reporter expanded 2>&1 | tee /tmp/tests.log || {
+            grep -Ei 'error|exception|failed|expected|actual|overflow|test/|found|matcher' /tmp/tests.log | head -20 | sed 's/^/::error::/'
+            exit 1
+          }
       - name: Package APK
         shell: bash
         run: |
