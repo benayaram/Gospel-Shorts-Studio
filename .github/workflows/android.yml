@@ -30,7 +30,13 @@ jobs:
             exit 1
           }
       - run: flutter test
-      - run: flutter build apk --debug
+      - name: Package APK
+        shell: bash
+        run: |
+          flutter build apk --debug 2>&1 | tee /tmp/build.log || {
+            grep -Ei 'error|failed|^>|^e:|could not|requires|exception|what went wrong|gradle file' /tmp/build.log | head -20 | sed 's/^/::error::/'
+            exit 1
+          }
       - uses: actions/upload-artifact@v6
         with:
           name: Holy-Word-Android
