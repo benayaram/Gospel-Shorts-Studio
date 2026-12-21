@@ -139,47 +139,24 @@ async function mount(ff: import("@ffmpeg/ffmpeg").FFmpeg, file: File) {
   )
     throw Error("Cannot read local file");
 }
-export async function transcribe(
-  file: File,
-  language: import("./assGenerator").Profile["language"],
-) {
-  const { FFmpeg } = await import("@ffmpeg/ffmpeg");
-  const ff = new FFmpeg();
-  let audio: Float32Array;
-  try {
-    await mount(ff, file);
-    const code = await ff.exec([
-      "-i",
-      "/media/input.mp4",
-      "-vn",
-      "-ac",
-      "1",
-      "-ar",
-      "16000",
-      "-f",
-      "f32le",
-      "audio.raw",
-    ]);
-    if (code) throw Error("No readable audio. Paste a transcript instead.");
-    const data = await ff.readFile("audio.raw");
-    if (typeof data === "string") throw Error("Invalid audio");
-    audio = new Float32Array(data.buffer);
-  } finally {
-    ff.terminate();
-  }
-  const worker = new Worker(new URL("./speech.worker.ts", import.meta.url));
+async function localSpeech(worker: Worker, pcm: Int16Array, language: string) {
+  const audio = Float32Array.from(pcm, (x) => x / 32768);
   const failure = Error(
-    "Local transcription unavailable. Check model access or paste a transcript.",
+    "Whisper could not transcribe on this device. Check the model download or try cloud transcription.",
   );
-  try {
-    return await new Promise<string>((resolve, reject) => {
-      worker.onerror = () => reject(failure);
-      worker.onmessage = (e) => (e.data ? resolve(e.data) : reject(failure));
-      worker.postMessage({ audio, language }, [audio.buffer]);
-    });
-  } finally {
-    worker.terminate();
-  }
+  return new Promise<Word[]>((resolve, reject) => {
+    const timer = setTimeout(() => reject(failure), 300000);
+    worker.onerror = () => {
+      clearTimeout(timer);
+      reject(failure);
+    };
+    worker.onmessage = (event) => {
+      clearTimeout(timer);
+      if (Array.isArray(event.data)) resolve(event.data);
+      else reject(failure);
+    };
+    worker.postMessage({ audio, language }, [audio.buffer]);
+  });
 }
 
 // Decode only on the device. With captions, send one volume reading per second.
@@ -188,7 +165,7 @@ export async function inspectAudio(
   file: File,
   duration: number,
   language: string,
-  cloud: boolean,
+  operation: "cloud" | "local" | "levels",
   progress: (label: string) => void,
 ) {
   const { FFmpeg } = await import("@ffmpeg/ffmpeg");
@@ -196,9 +173,10 @@ export async function inspectAudio(
   const words: Word[] = [],
     levels: number[] = [];
   let engine = "";
+  let worker: Worker | undefined;
   try {
     await mount(ff, file);
-    if (!cloud) {
+    if (operation === "levels") {
       const code = await ff.exec([
         "-i",
         "/media/input.mp4",
@@ -224,9 +202,13 @@ export async function inspectAudio(
         }
       }
     } else {
+      if (operation === "local")
+        worker = new Worker(new URL("./speech.worker.ts", import.meta.url));
       for (let offset = 0; offset < duration; offset += 90) {
         progress(
-          "Transcribing audio · part " +
+          (worker
+            ? "Local Whisper · first use downloads a model · part "
+            : "Transcribing audio · part ") +
             (1 + offset / 90) +
             " of " +
             Math.ceil(duration / 90),
@@ -244,14 +226,19 @@ export async function inspectAudio(
           "1",
           "-ar",
           "16000",
+          // Container timestamps can include extra audio beyond the requested -t.
+          "-af",
+          "aresample=16000,atrim=end_sample=1440000",
           "-f",
           "s16le",
           "sample.raw",
         ]);
-        if (code) throw Error("Cannot decode audio. Paste captions instead.");
-        const bytes = await ff.readFile("sample.raw");
+        if (code)
+          throw Error("Cannot read an audio track. Choose a video with sound.");
+        const raw = await ff.readFile("sample.raw");
         await ff.deleteFile("sample.raw");
-        if (typeof bytes === "string" || !bytes.length) continue;
+        if (typeof raw === "string" || !raw.length) continue;
+        const bytes = raw.subarray(0, 90 * 16000 * 2);
         const pcm = new Int16Array(
           bytes.buffer,
           bytes.byteOffset,
@@ -266,32 +253,45 @@ export async function inspectAudio(
             10 * Math.log10(power / (end - i)),
           );
         }
-        const res = await fetch(
-          "/api/transcribe?language=" + encodeURIComponent(language),
-          {
-            method: "POST",
-            headers: { "Content-Type": "application/octet-stream" },
-            body: new Uint8Array(bytes),
-            signal: AbortSignal.timeout(90000),
-          },
-        );
-        const body = await res.json().catch(() => null);
-        if (!res.ok || !body?.words)
-          throw Error(
-            body?.error || "Transcription unavailable. Paste captions instead.",
+        // Skip digital silence, and keep only one decoded block in memory.
+        if (!pcm.some((sample) => sample !== 0)) continue;
+        let segment: Word[];
+        if (worker) {
+          engine = "Local Whisper · estimated word timing";
+          segment = await localSpeech(worker, pcm, language);
+        } else {
+          const res = await fetch(
+            "/api/transcribe?language=" + encodeURIComponent(language),
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/octet-stream" },
+              body: new Uint8Array(bytes),
+              signal: AbortSignal.timeout(90000),
+            },
           );
-        engine = body.engine;
-        for (const w of body.words as Word[]) {
+          const body = await res.json().catch(() => null);
+          if (!res.ok || !body?.words)
+            throw Error(
+              body?.error ||
+                "Cloud transcription failed. Retry or use local Whisper.",
+            );
+          engine = body.engine;
+          segment = body.words;
+        }
+        for (const w of segment) {
           const start = offset + w.start,
             end = Math.min(duration, offset + w.end);
           if (end > start) words.push({ ...w, start, end });
         }
       }
       if (!words.length)
-        throw Error("No speech detected. Check the audio or paste captions.");
+        throw Error(
+          "No speech detected. Check the spoken language and audio track.",
+        );
     }
-    return { levels, words, engine };
+    return { levels: Array.from(levels, (x) => x ?? -120), words, engine };
   } finally {
+    worker?.terminate();
     ff.terminate();
   }
 }

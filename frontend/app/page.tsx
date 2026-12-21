@@ -24,11 +24,11 @@ import {
 import { AdBanner } from "./AdBanner";
 import { Moment, Rendered } from "./Moments";
 import { overlapping } from "../lib/cut";
+import { YouTubePreview, youtubeId } from "./YouTubePreview";
 import { Editor } from "./Editor";
 import { api, download } from "../lib/client";
 import {
   inspectAudio,
-  transcribe,
   useViralReelRenderer,
 } from "../lib/useViralReelRenderer";
 import type {
@@ -100,10 +100,13 @@ export default function Home() {
   const cache = useRef<{
     file: File;
     language: string;
+    operation: "levels" | "local" | "cloud";
     result: Awaited<ReturnType<typeof inspectAudio>>;
   } | null>(null);
   const [library, list] = useState<ProjectData[]>(),
     [open, expand] = useState(false);
+  const [retryCloud, offerCloud] = useState(false);
+  const [linkedFile, setLinkedFile] = useState<File>();
   const covers = useRef(new Map<ViralReelConfig, Blob>());
   const { render, progress, outputs, clear } = useViralReelRenderer();
   const busy = !!(pending || progress);
@@ -177,7 +180,17 @@ export default function Home() {
     }
     notify("");
     cache.current = null;
+    offerCloud(false);
     setCloud(false);
+    if (step === 0) {
+      if (file || youtube) paste("");
+      tab(false);
+      link("");
+      expand(false);
+      mark(true);
+    } else setLinkedFile(f);
+    lengthOf(0);
+    src("");
     attach(f);
     clear();
   }
@@ -212,72 +225,79 @@ export default function Home() {
       clear();
     }
   }
-  function analyze() {
+  function analyze(useCloud = cloud) {
     if (
       project &&
       !confirm("Replace the current moments and edits with a new analysis?")
     )
       return;
     if (!transcript.trim() && (youtube ? !url.trim() : !file)) {
-      expand(true);
       notify(
-        "Paste the spoken words or timed captions to find complete thoughts.",
+        youtube
+          ? "Enter a public YouTube link or choose the video file."
+          : "Choose your video or switch to YouTube URL.",
       );
       return;
     }
+    offerCloud(false);
     run("Finding peak moments…", async () => {
-      expand(true);
-      let text = transcript;
+      const text = transcript.trim();
       let levels: number[] = [];
       let timed: Word[] | undefined;
       let engine = "";
-      if (file && !youtube && (method === "ai" || cloud)) {
-        const useCloud = cloud && !text.trim();
-        wait("Listening for changes in audio energy…");
+      if (file && !youtube && (!text || method === "ai")) {
+        if (!duration || duration > 28800)
+          throw Error("Choose a playable recording of up to 8 hours.");
+        const operation = text ? "levels" : useCloud ? "cloud" : "local";
+        wait("Reading the audio track…");
         const prev = cache.current;
-        const audio =
-          prev &&
-          prev.file === file &&
-          prev.language === profile.language &&
-          (!useCloud || prev.result.words.length)
-            ? prev.result
-            : await inspectAudio(
-                file,
-                duration,
-                profile.language,
-                useCloud,
-                wait,
-              ).catch((error) => {
-                if (useCloud) throw error;
-                return { words: [], levels: [], engine: "" };
-              });
-        cache.current = { file, language: profile.language, result: audio };
-        levels = audio.levels;
-        if (useCloud) {
-          timed = audio.words;
-          engine = audio.engine;
+        try {
+          if (
+            !prev ||
+            prev.file !== file ||
+            prev.language !== profile.language ||
+            prev.operation !== operation
+          ) {
+            const result = await inspectAudio(
+              file,
+              duration,
+              profile.language,
+              operation,
+              wait,
+            );
+            cache.current = {
+              file,
+              language: profile.language,
+              operation,
+              result,
+            };
+          }
+          const result = cache.current!.result;
+          levels = result.levels;
+          if (!text) {
+            timed = result.words;
+            engine = result.engine;
+          }
+        } catch (error) {
+          if (operation === "local") offerCloud(true);
+          if (operation !== "levels") throw error;
         }
       }
-      if (!youtube && file && !text.trim() && !timed) {
-        if (duration > 3600)
-          throw Error(
-            "For videos over an hour, paste captions to limit browser memory use.",
-          );
-        wait("Transcribing locally · downloading Whisper on first use…");
-        text = await transcribe(file, profile.language);
-        paste(text);
-        wait("Finding peak moments…");
-      }
       wait(
-        method === "ai"
-          ? "Scoring hooks, context and payoffs…"
-          : "Finding sentence cuts…",
+        youtube && !text
+          ? method === "ai"
+            ? "Checking captions and analyzing the YouTube recording…"
+            : "Checking YouTube captions…"
+          : method === "ai"
+            ? "Scoring hooks, context and payoffs…"
+            : "Finding sentence cuts…",
       );
       const data = await api<{
         clips: ViralReelConfig[];
         words: Word[];
         mode: string;
         timing: string;
+        sourceUrl?: string;
       }>("analyze-transcript", {
         profile,
         url: youtube ? url.trim() : "",
@@ -291,12 +311,23 @@ export default function Home() {
         duration: youtube ? undefined : duration || undefined,
       });
       reset();
+      if (youtube) {
+        attach(undefined);
+        cache.current = null;
+        src("");
+        lengthOf(0);
+      }
+      setLinkedFile(youtube ? undefined : file);
       update({
         id: crypto.randomUUID(),
         profile,
         clips: data.clips,
         words: data.words,
-        source: ((youtube && url) || file?.name || "Transcript").slice(0, 180),
+        source: (
+          data.sourceUrl ||
+          (youtube ? url.trim() : file?.name) ||
+          "Transcript"
+        ).slice(0, 180),
       });
       explain(
         [
@@ -347,14 +378,20 @@ export default function Home() {
     if (!discard()) return;
     reset();
     cache.current = null;
+    offerCloud(false);
     setCloud(false);
     attach(undefined);
+    setLinkedFile(undefined);
     link("");
     paste("");
     list(undefined);
     tab(false);
     expand(false);
     if (p) {
+      if (youtubeId(p.source)) {
+        link(p.source);
+        tab(true);
+      }
       setProfile(p.profile);
       update(p);
       explain("Saved project · reconnect your local video");
@@ -366,7 +403,10 @@ export default function Home() {
       className="sr-only"
       type="file"
       accept="video/*"
-      onChange={(e) => choose(e.target.files?.[0])}
+      onChange={(e) => {
+        choose(e.target.files?.[0]);
+        e.target.value = "";
+      }}
     />
   );
   return (
@@ -420,7 +460,7 @@ export default function Home() {
             )}
             {library.map((p) => (
               <button
-                className="card w-full mt-3 justify-between"
+                className="card w-full mt-3 justify-between [overflow-wrap:anywhere]"
                 key={p.id}
                 onClick={() => load(p)}
               >
@@ -544,6 +584,17 @@ export default function Home() {
                           className={youtube === y ? "active" : ""}
                           key={String(y)}
                           onClick={() => {
+                            if (y === youtube) return;
+                            if (
+                              transcript.trim() &&
+                              !confirm(
+                                "Clear the pasted transcript and switch video source?",
+                              )
+                            )
+                              return;
+                            paste("");
+                            expand(false);
+                            offerCloud(false);
                             tab(y);
                             notify("");
                           }}
@@ -570,13 +621,25 @@ export default function Home() {
                             type="url"
                             placeholder="https://www.youtube.com/watch?v=…"
                             value={url}
-                            onChange={(e) => link(e.target.value)}
+                            onChange={(e) => {
+                              link(e.target.value);
+                              if (url && transcript.trim()) paste("");
+                              notify("");
+                              mark(true);
+                            }}
                           />
                         </label>
                         <p className="muted mt-3">
-                          We’ll look for public captions. Attach a matching
-                          local copy in the studio to preview and export.
+                          {method === "ai"
+                            ? "For public videos and finished livestreams, we check captions first. If unavailable, Gemini analyzes the recording using its public link."
+                            : "Basic mode needs public captions. Switch to AI clipping to analyze a recording without captions."}{" "}
+                          Review cuts on YouTube. MP4 export uses the original
+                          video on your device.
                         </p>
+                        <label className="btn cursor-pointer">
+                          {upload}
+                          <Upload /> Use the video file instead
+                        </label>
                       </>
                     ) : (
                       <label
@@ -615,14 +678,17 @@ export default function Home() {
                           <input
                             type="checkbox"
                             checked={cloud}
-                            onChange={(e) => setCloud(e.target.checked)}
+                            onChange={(e) => {
+                              setCloud(e.target.checked);
+                              offerCloud(false);
+                            }}
                           />
                           Use cloud transcription
                         </label>
                         <p className="muted">
                           {cloud
                             ? "Audio goes to the studio server and its speech provider in 90-second sections."
-                            : "Whisper downloads a model and transcribes locally."}
+                            : "Whisper transcribes the audio on this device in 90-second sections. The first run downloads a model."}
                         </p>
                       </div>
                     )}
@@ -642,11 +708,16 @@ export default function Home() {
                         rows={5}
                         placeholder="Paste sermon text or timed SRT / WebVTT captions…"
                         value={transcript}
-                        onChange={(e) => paste(e.target.value)}
+                        onChange={(e) => {
+                          paste(e.target.value);
+                          offerCloud(false);
+                          mark(true);
+                        }}
                       />
                       <small>
-                        Plain text timing is estimated. Timed captions are more
-                        accurate.
+                        Optional. Pasted text takes priority over automatic
+                        transcription. Plain text timing is estimated. Timed
+                        captions are more accurate.
                       </small>
                     </details>
                     <div className="row mt-5 muted">
@@ -716,6 +787,27 @@ export default function Home() {
                       : "Basic mode splits on sentences and pauses without AI scoring. Include at least three thoughts."}
                   </p>
                 </fieldset>
+                {retryCloud && !youtube && file && !transcript.trim() && (
+                  <div className="card mt-4">
+                    <b>Try cloud transcription</b>
+                    <p className="muted my-2">
+                      This sends 90-second sections of audio to the studio
+                      server and its speech provider. Your video stays on this
+                      device.
+                    </p>
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={busy}
+                      onClick={() => {
+                        setCloud(true);
+                        analyze(true);
+                      }}
+                    >
+                      Transcribe audio in the cloud and retry
+                    </button>
+                  </div>
+                )}
                 <div className="actions">
                   <span className="row muted">
                     {project && (
@@ -723,6 +815,10 @@ export default function Home() {
                         type="button"
                         className="link"
                         onClick={() => {
+                          if (file !== linkedFile) {
+                            attach(linkedFile);
+                            cache.current = null;
+                          }
                           update({ ...project, profile });
                           go(1);
                         }}
@@ -735,7 +831,7 @@ export default function Home() {
                   </span>
                   <button
                     className="btn primary"
-                    disabled={busy || (!!file && !duration)}
+                    disabled={busy || (!youtube && !!file && !duration)}
                   >
                     <Sparkles />
                     Find peak moments
@@ -765,6 +861,36 @@ export default function Home() {
                     {dirty ? "Save project" : "Saved"}
                   </button>
                 </div>
+                {step >= 1 && (
+                  <div className="actions">
+                    <span className="muted">
+                      {file?.name ||
+                        "Choose the original video for local MP4 export. Your clip selections will stay in place."}
+                    </span>
+                    <label className="btn !mt-0 cursor-pointer">
+                      <Upload />
+                      Choose video
+                      <input
+                        className="sr-only"
+                        disabled={busy}
+                        type="file"
+                        accept="video/*"
+                        onChange={(e) => {
+                          choose(e.target.files?.[0]);
+                          e.target.value = "";
+                        }}
+                      />
+                    </label>
+                  </div>
+                )}
+                {file &&
+                  duration > 0 &&
+                  clips.some((c) => c.endTime > duration + 0.05) && (
+                    <p className="notice">
+                      Some cuts extend beyond this file. Check that you selected
+                      the full recording.
+                    </p>
+                  )}
                 {step === 1 && (
                   <>
                     <p className="muted">{mode}</p>
@@ -794,6 +920,7 @@ export default function Home() {
                         clip={c}
                         words={project!.words}
                         number={i + 1}
+                        source={project!.source}
                         video={video}
                         toggle={() =>
                           change(
@@ -826,25 +953,6 @@ export default function Home() {
                     </div>
                   </>
                 )}
-                {step >= 2 && (
-                  <div className="actions">
-                    <span className="muted">
-                      {file?.name ||
-                        "Attach a matching local video for preview and export."}
-                    </span>
-                    <label className="btn !mt-0 cursor-pointer">
-                      <Upload />
-                      Choose video
-                      <input
-                        className="sr-only"
-                        disabled={busy}
-                        type="file"
-                        accept="video/*"
-                        onChange={(e) => choose(e.target.files?.[0])}
-                      />
-                    </label>
-                  </div>
-                )}
                 {step === 2 && selected[current] && (
                   <>
                     <div className="tabs flex-wrap">
@@ -858,6 +966,12 @@ export default function Home() {
                         </button>
                       ))}
                     </div>
+                    {!video && (
+                      <YouTubePreview
+                        source={project!.source}
+                        clip={selected[current]}
+                      />
+                    )}
                     <Editor
                       key={current}
                       c={selected[current]}
@@ -991,9 +1105,16 @@ export default function Home() {
         {(message || pending || progress) && (
           <div
             role="status"
-            className="notice row justify-between sticky bottom-4"
+            className="notice row flex-wrap justify-between sticky bottom-4"
           >
-            {progress || pending || message}
+            <span className="flex-1 min-w-44">
+              {progress || pending || message}
+            </span>
+            {!busy && step === 0 && youtube && !library && (
+              <label className="btn cursor-pointer !mt-0">
+                {upload}Choose recording
+              </label>
+            )}
             {!busy && (
               <button aria-label="Dismiss" onClick={() => notify("")}>
                 <X />

@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import type { Word, ViralReelConfig } from "../lib/assGenerator";
 import { stamp } from "../lib/assGenerator";
+import { YouTubePreview } from "./YouTubePreview";
 import { Play, CheckCircle2 } from "lucide-react";
 
 const parts = {
@@ -17,12 +18,14 @@ export function Moment({
   words,
   toggle,
   video,
+  source,
 }: {
   clip: ViralReelConfig;
   number: number;
   words: Word[];
   toggle: () => void;
   video: string;
+  source: string;
 }) {
   const score =
     c.scores && Object.values(c.scores).reduce((sum, x) => sum + x, 0);
@@ -86,6 +89,7 @@ export function Moment({
           <p className="mt-2">{lines}</p>
         </details>
       </div>
+      {!video && <YouTubePreview source={source} clip={c} />}
       {video && watch && (
         <video
           key={c.startTime}
