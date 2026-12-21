@@ -22,9 +22,15 @@ import {
   X,
 } from "lucide-react";
 import { AdBanner } from "./AdBanner";
+import { Moment, Rendered } from "./Moments";
+import { overlapping } from "../lib/cut";
 import { Editor } from "./Editor";
 import { api, download } from "../lib/client";
-import { transcribe, useViralReelRenderer } from "../lib/useViralReelRenderer";
+import {
+  inspectAudio,
+  transcribe,
+  useViralReelRenderer,
+} from "../lib/useViralReelRenderer";
 import type {
   Profile,
   ProjectData,
@@ -86,6 +92,16 @@ export default function Home() {
     [mode, explain] = useState(""),
     [pending, wait] = useState(""),
     [dirty, mark] = useState(false);
+  const [method, setMethod] = useState("ai"),
+    [length, setLength] = useState("standard"),
+    [count, setCount] = useState(5),
+    [focus, setFocus] = useState(""),
+    [cloud, setCloud] = useState(false);
+  const cache = useRef<{
+    file: File;
+    language: string;
+    result: Awaited<ReturnType<typeof inspectAudio>>;
+  } | null>(null);
   const [library, list] = useState<ProjectData[]>(),
     [open, expand] = useState(false);
   const covers = useRef(new Map<ViralReelConfig, Blob>());
@@ -93,9 +109,10 @@ export default function Home() {
   const busy = !!(pending || progress);
   const clips = project?.clips || [],
     selected = clips.filter((c) => c.selected);
-  const invalid = selected.some(
-    (c) => !c.hookText.trim() || c.endTime > duration + 0.05,
-  );
+  const overlap = overlapping(selected);
+  const invalid =
+    overlap ||
+    selected.some((c) => !c.hookText.trim() || c.endTime > duration + 0.05);
   useEffect(() => {
     try {
       const p = localStorage.getItem("hw-profile");
@@ -159,6 +176,8 @@ export default function Home() {
       return;
     }
     notify("");
+    cache.current = null;
+    setCloud(false);
     attach(f);
     clear();
   }
@@ -209,7 +228,37 @@ export default function Home() {
     run("Finding peak moments…", async () => {
       expand(true);
       let text = transcript;
-      if (!youtube && file && !text.trim()) {
+      let levels: number[] = [];
+      let timed: Word[] | undefined;
+      let engine = "";
+      if (file && !youtube && (method === "ai" || cloud)) {
+        const useCloud = cloud && !text.trim();
+        wait("Listening for changes in audio energy…");
+        const prev = cache.current;
+        const audio =
+          prev &&
+          prev.file === file &&
+          prev.language === profile.language &&
+          (!useCloud || prev.result.words.length)
+            ? prev.result
+            : await inspectAudio(
+                file,
+                duration,
+                profile.language,
+                useCloud,
+                wait,
+              ).catch((error) => {
+                if (useCloud) throw error;
+                return { words: [], levels: [], engine: "" };
+              });
+        cache.current = { file, language: profile.language, result: audio };
+        levels = audio.levels;
+        if (useCloud) {
+          timed = audio.words;
+          engine = audio.engine;
+        }
+      }
+      if (!youtube && file && !text.trim() && !timed) {
         if (duration > 3600)
           throw Error(
             "For videos over an hour, paste captions to limit browser memory use.",
@@ -219,6 +268,11 @@ export default function Home() {
         paste(text);
         wait("Finding peak moments…");
       }
+      wait(
+        method === "ai"
+          ? "Scoring hooks, context and payoffs…"
+          : "Finding sentence cuts…",
+      );
       const data = await api<{
         clips: ViralReelConfig[];
         words: Word[];
@@ -228,7 +282,13 @@ export default function Home() {
         profile,
         url: youtube ? url.trim() : "",
         transcript: text,
-        duration: duration || undefined,
+        words: timed,
+        levels,
+        method,
+        length,
+        count,
+        focus: focus.trim(),
+        duration: youtube ? undefined : duration || undefined,
       });
       reset();
       update({
@@ -238,7 +298,19 @@ export default function Home() {
         words: data.words,
         source: ((youtube && url) || file?.name || "Transcript").slice(0, 180),
       });
-      explain(data.mode + " · " + data.timing);
+      explain(
+        [
+          data.mode,
+          engine || data.timing,
+          method === "ai" && !youtube && file
+            ? levels.length
+              ? "Audio energy analyzed"
+              : "No audio levels available"
+            : "",
+        ]
+          .filter(Boolean)
+          .join(" · "),
+      );
       mark(true);
       go(1);
     });
@@ -274,6 +346,8 @@ export default function Home() {
   function load(p?: ProjectData) {
     if (!discard()) return;
     reset();
+    cache.current = null;
+    setCloud(false);
     attach(undefined);
     link("");
     paste("");
@@ -535,11 +609,22 @@ export default function Home() {
                         )}
                       </label>
                     )}
-                    {file && !youtube && !transcript && (
-                      <p className="muted mt-2">
-                        Without captions, Whisper downloads a speech model and
-                        transcribes locally.
-                      </p>
+                    {file && !youtube && !transcript.trim() && (
+                      <div className="mt-3">
+                        <label className="row">
+                          <input
+                            type="checkbox"
+                            checked={cloud}
+                            onChange={(e) => setCloud(e.target.checked)}
+                          />
+                          Use cloud transcription
+                        </label>
+                        <p className="muted">
+                          {cloud
+                            ? "Audio goes to the studio server and its speech provider in 90-second sections."
+                            : "Whisper downloads a model and transcribes locally."}
+                        </p>
+                      </div>
                     )}
                     <details
                       open={open}
@@ -555,7 +640,7 @@ export default function Home() {
                         aria-label="Transcript"
                         maxLength={160000}
                         rows={5}
-                        placeholder="Paste at least three sentences or timed SRT / WebVTT captions…"
+                        placeholder="Paste sermon text or timed SRT / WebVTT captions…"
                         value={transcript}
                         onChange={(e) => paste(e.target.value)}
                       />
@@ -566,10 +651,70 @@ export default function Home() {
                     </details>
                     <div className="row mt-5 muted">
                       <LockKeyhole size={16} className="shrink-0" />
-                      Video stays on your device. Transcript and profile go to
-                      the analysis service.
+                      Video stays on your device. Analysis uses your profile,
+                      transcript and available volume levels.
                     </div>
                   </section>
+                </fieldset>
+                <fieldset className="card mt-5" disabled={busy}>
+                  <h2>
+                    <span className="icon">
+                      <Sparkles size={20} />
+                    </span>
+                    Clip selection
+                  </h2>
+                  <div className="grid gap-x-5 sm:grid-cols-2 lg:grid-cols-4">
+                    <label>
+                      Method
+                      <select
+                        value={method}
+                        onChange={(e) => setMethod(e.target.value)}
+                      >
+                        <option value="ai">AI clipping</option>
+                        <option value="basic">Basic sentence cuts</option>
+                      </select>
+                    </label>
+                    {method === "ai" && (
+                      <label>
+                        Clip length
+                        <select
+                          value={length}
+                          onChange={(e) => setLength(e.target.value)}
+                        >
+                          <option value="short">10–20 seconds</option>
+                          <option value="standard">20–45 seconds</option>
+                          <option value="extended">45–90 seconds</option>
+                        </select>
+                      </label>
+                    )}
+                    <label>
+                      Maximum clips
+                      <select
+                        value={count}
+                        onChange={(e) => setCount(Number(e.target.value))}
+                      >
+                        {Array.from({ length: 8 }, (_, i) => (
+                          <option key={i}>{i + 1}</option>
+                        ))}
+                      </select>
+                    </label>
+                    {method === "ai" && (
+                      <label>
+                        Focus (optional)
+                        <input
+                          value={focus}
+                          maxLength={240}
+                          onChange={(e) => setFocus(e.target.value)}
+                          placeholder="e.g. Hope in difficult times"
+                        />
+                      </label>
+                    )}
+                  </div>
+                  <p className="muted mt-3">
+                    {method === "ai"
+                      ? "Gemini looks for complete thoughts and distinct highlights. Scores of 70 or more are recommended. Scores from 55 to 69 are marked Maybe."
+                      : "Basic mode splits on sentences and pauses without AI scoring. Include at least three thoughts."}
+                  </p>
                 </fieldset>
                 <div className="actions">
                   <span className="row muted">
@@ -644,36 +789,20 @@ export default function Home() {
                       </button>
                     </div>
                     {clips.map((c, i) => (
-                      <label
+                      <Moment
                         key={i}
-                        className={
-                          "card block cursor-pointer " +
-                          (c.selected ? "selected" : "")
+                        clip={c}
+                        words={project!.words}
+                        number={i + 1}
+                        video={video}
+                        toggle={() =>
+                          change(
+                            clips.map((x) =>
+                              x === c ? { ...x, selected: !x.selected } : x,
+                            ),
+                          )
                         }
-                      >
-                        <span className="row text-base">
-                          <input
-                            type="checkbox"
-                            checked={c.selected}
-                            onChange={() =>
-                              change(
-                                clips.map((x) =>
-                                  x === c ? { ...c, selected: !x.selected } : x,
-                                ),
-                              )
-                            }
-                          />
-                          #{i + 1} {c.topic}
-                        </span>
-                        <span className="block link my-2">
-                          {c.startTime.toFixed(1)}s – {c.endTime.toFixed(1)}s ·{" "}
-                          {c.scriptureRef}
-                        </span>
-                        <span className="block">{c.hookText}</span>
-                        <small>
-                          {c.whyItWorks} · {c.dramatizedLabel}
-                        </small>
-                      </label>
+                      />
                     ))}
                     <div className="actions">
                       <button onClick={() => go(0)}>
@@ -772,6 +901,7 @@ export default function Home() {
                         <strong>
                           {i + 1}. {c.topic}
                         </strong>
+                        {outputs[i] && <Rendered blob={outputs[i].files.mp4} />}
                         <div className="row mt-2 flex-wrap">
                           {outputs[i] &&
                             Object.entries(outputs[i].files).map(
@@ -793,8 +923,9 @@ export default function Home() {
                     ))}
                     {invalid && file && (
                       <p className="notice">
-                        Check hook text and ensure all cuts fit the video
-                        duration.
+                        {overlap
+                          ? "Selected clips overlap. Trim the boundaries or remove a clip."
+                          : "Check hook text and ensure all cuts fit the video duration."}
                       </p>
                     )}
                     <div className="actions">

@@ -49,6 +49,7 @@ try {
     await page
       .locator("textarea")
       .fill("God is good. Read John 3:16. Glory to God!");
+    await page.getByLabel("Method").selectOption("basic");
     await click("Find peak moments");
     await page.getByText("Select all").waitFor();
     assert.ok(await page.getByText("Edit clip", { exact: true }).isDisabled());

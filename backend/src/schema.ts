@@ -6,8 +6,26 @@ export const profile = z.strictObject({
   handle: short.regex(/^@[\p{L}\p{M}\d_.-]+$/u),
   audience: short,
 });
+const time = z.number().min(0).max(28800);
+const word = z
+  .strictObject({ text: short, start: time, end: time })
+  .refine((w) => w.end > w.start);
+export const points = z.strictObject({
+  hook: z.int().min(0).max(25),
+  standalone: z.int().min(0).max(20),
+  payoff: z.int().min(0).max(20),
+  energy: z.int().min(0).max(15),
+  specifics: z.int().min(0).max(10),
+  ending: z.int().min(0).max(10),
+});
 export const input = z.strictObject({
   profile,
+  method: z.enum(["ai", "basic", "auto"]).default("auto"),
+  focus: z.string().trim().max(240).default(""),
+  length: z.enum(["short", "standard", "extended"]).default("standard"),
+  count: z.int().min(1).max(8).default(5),
+  levels: z.array(z.number().min(-120).max(12)).max(28801).default([]),
+  words: z.array(word).min(1).max(40000).optional(),
   transcript: z.string().trim().max(160000).default(""),
   url: z.string().max(500).default(""),
   duration: z.number().positive().max(28800).optional(),
@@ -26,10 +44,11 @@ export const idea = z.strictObject({
   whyItWorks: short,
   seoMetadata: seo,
 });
-const time = z.number().min(0).max(28800);
 export const reel = idea
   .omit({ first: true, last: true })
   .extend({
+    scores: points.optional(),
+    peak: time.optional(),
     startTime: time,
     endTime: time,
     scriptureRef: short,
@@ -46,10 +65,7 @@ export const reel = idea
 export const project = z.strictObject({
   id: z.uuid(),
   profile,
-  words: z
-    .array(z.strictObject({ text: short, start: time, end: time }))
-    .min(1)
-    .max(40000),
+  words: z.array(word).min(1).max(40000),
   clips: z.array(reel).min(1).max(8),
   source: short,
 });

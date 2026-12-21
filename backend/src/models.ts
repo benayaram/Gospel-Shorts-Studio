@@ -15,6 +15,21 @@ export const MinistryProfile = model(
 const ViralReelConfig = new Schema(
   {
     topic: String,
+    scores: {
+      type: new Schema(
+        {
+          hook: Number,
+          standalone: Number,
+          payoff: Number,
+          energy: Number,
+          specifics: Number,
+          ending: Number,
+        },
+        { _id: false },
+      ),
+      default: undefined,
+    },
+    peak: Number,
     startTime: Number,
     endTime: Number,
     scriptureRef: String,
