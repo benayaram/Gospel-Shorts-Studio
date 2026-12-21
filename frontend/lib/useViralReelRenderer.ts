@@ -1,3 +1,4 @@
+import { punchTimes, zoomFilter } from "./cut";
 import { useRef, useState } from "react";
 import { assGenerator, type Word, type ViralReelConfig } from "./assGenerator";
 import { canvasThumbnail } from "./canvasThumbnail";
@@ -60,13 +61,7 @@ export function useViralReelRenderer() {
             "fps=30",
           ];
           if (c.punchZoom)
-            filters.push(
-              "zoompan=z='1+0.055*max(0,sin(on*PI/90))':x='iw/2-iw/zoom/2':y='ih/2-ih/zoom/2':d=1:s=" +
-                width +
-                "x" +
-                height +
-                ":fps=30",
-            );
+            filters.push(zoomFilter(punchTimes(words, c), width, height));
           if (c.gospelColorGrade) filters.push("colorbalance=rm=.06:bm=-.04");
           filters.push("ass=clip.ass:fontsdir=/fonts");
           const code = await ff.exec([
@@ -112,6 +107,7 @@ export function useViralReelRenderer() {
               type: "text/plain;charset=utf-8",
             }),
           };
+          await verifyVideo(files.mp4, width, height, length);
           results((prev) => [...prev, { name: "holyword-" + (i + 1), files }]);
         } finally {
           ff.terminate();
@@ -183,5 +179,157 @@ export async function transcribe(
     });
   } finally {
     worker.terminate();
+  }
+}
+
+// Decode only on the device. With captions, send one volume reading per second.
+// The audio itself leaves the browser only for the explicit cloud option.
+export async function inspectAudio(
+  file: File,
+  duration: number,
+  language: string,
+  cloud: boolean,
+  progress: (label: string) => void,
+) {
+  const { FFmpeg } = await import("@ffmpeg/ffmpeg");
+  const ff = new FFmpeg();
+  const words: Word[] = [],
+    levels: number[] = [];
+  let engine = "";
+  try {
+    await mount(ff, file);
+    if (!cloud) {
+      const code = await ff.exec([
+        "-i",
+        "/media/input.mp4",
+        "-vn",
+        "-af",
+        "aresample=8000,asetnsamples=n=8000,astats=metadata=1:reset=1,ametadata=print:key=lavfi.astats.Overall.RMS_level:file=rms.txt",
+        "-f",
+        "null",
+        "-",
+      ]);
+      if (code === 0) {
+        const log = String(await ff.readFile("rms.txt", "utf8"));
+        for (const match of log.matchAll(/RMS_level=([^\s]+)/g)) {
+          levels.push(
+            Math.max(
+              -120,
+              Math.min(
+                12,
+                Number.isFinite(Number(match[1])) ? Number(match[1]) : -120,
+              ),
+            ),
+          );
+        }
+      }
+    } else {
+      for (let offset = 0; offset < duration; offset += 90) {
+        progress(
+          "Transcribing audio · part " +
+            (1 + offset / 90) +
+            " of " +
+            Math.ceil(duration / 90),
+        );
+        const code = await ff.exec([
+          "-y",
+          "-ss",
+          String(offset),
+          "-i",
+          "/media/input.mp4",
+          "-t",
+          "90",
+          "-vn",
+          "-ac",
+          "1",
+          "-ar",
+          "16000",
+          "-f",
+          "s16le",
+          "sample.raw",
+        ]);
+        if (code) throw Error("Cannot decode audio. Paste captions instead.");
+        const bytes = await ff.readFile("sample.raw");
+        await ff.deleteFile("sample.raw");
+        if (typeof bytes === "string" || !bytes.length) continue;
+        const pcm = new Int16Array(
+          bytes.buffer,
+          bytes.byteOffset,
+          bytes.byteLength / 2,
+        );
+        for (let i = 0; i < pcm.length; i += 16000) {
+          let power = 0;
+          const end = Math.min(pcm.length, i + 16000);
+          for (let j = i; j < end; j++) power += (pcm[j] / 32768) ** 2;
+          levels[offset + i / 16000] = Math.max(
+            -120,
+            10 * Math.log10(power / (end - i)),
+          );
+        }
+        const res = await fetch(
+          "/api/transcribe?language=" + encodeURIComponent(language),
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/octet-stream" },
+            body: new Uint8Array(bytes),
+            signal: AbortSignal.timeout(90000),
+          },
+        );
+        const body = await res.json().catch(() => null);
+        if (!res.ok || !body?.words)
+          throw Error(
+            body?.error || "Transcription unavailable. Paste captions instead.",
+          );
+        engine = body.engine;
+        for (const w of body.words as Word[]) {
+          const start = offset + w.start,
+            end = Math.min(duration, offset + w.end);
+          if (end > start) words.push({ ...w, start, end });
+        }
+      }
+      if (!words.length)
+        throw Error("No speech detected. Check the audio or paste captions.");
+    }
+    return { levels, words, engine };
+  } finally {
+    ff.terminate();
+  }
+}
+
+async function verifyVideo(
+  blob: Blob,
+  width: number,
+  height: number,
+  length: number,
+) {
+  const url = URL.createObjectURL(blob);
+  try {
+    const video = document.createElement("video");
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(
+        () => reject(Error("Video verification timed out.")),
+        15000,
+      );
+      video.onloadedmetadata = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      video.onerror = () => {
+        clearTimeout(timer);
+        reject(Error("The exported video could not be read."));
+      };
+      video.src = url;
+    });
+    if (
+      video.videoWidth !== width ||
+      video.videoHeight !== height ||
+      !Number.isFinite(video.duration) ||
+      Math.abs(video.duration - length) > 0.25
+    )
+      throw Error(
+        "Output duration or frame size did not match the clip. Check your source.",
+      );
+  } finally {
+    URL.revokeObjectURL(url);
   }
 }

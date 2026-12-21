@@ -1,3 +1,4 @@
+import { edge, punchTimes } from "../lib/cut";
 import { useEffect, useRef, useState } from "react";
 import { Copy, ImagePlus, SlidersHorizontal, Play, Pause } from "lucide-react";
 import type { ViralReelConfig, Word } from "../lib/assGenerator";
@@ -96,6 +97,7 @@ export function Editor({
   }
   const elapsed = time - c.startTime;
   const seo = c.seoMetadata;
+  const punches = punchTimes(words, c);
   return (
     <div className="grid2">
       <section className="card">
@@ -122,7 +124,10 @@ export function Editor({
                 transform:
                   "scale(" +
                   (c.punchZoom
-                    ? 1 + 0.055 * Math.max(0, Math.sin((elapsed * Math.PI) / 3))
+                    ? punches.length
+                      ? 1 +
+                        0.055 * (punches.filter((t) => elapsed >= t).length % 2)
+                      : 1.045
                     : 1) +
                   ")",
               }}
@@ -170,9 +175,10 @@ export function Editor({
             </b>
             <div className="row">
               {[-5, 5].map((delta) => {
-                const v = Math.min(
-                  duration || 28800,
-                  Math.max(0, c[k] + delta),
+                const v = edge(
+                  words,
+                  Math.min(duration || 28800, Math.max(0, c[k] + delta)),
+                  k,
                 );
                 return (
                   <button
@@ -182,7 +188,9 @@ export function Editor({
                       v === c[k] ||
                       (k === "startTime" ? v >= c.endTime : v <= c.startTime)
                     }
-                    onClick={() => patch({ [k]: v })}
+                    onClick={() =>
+                      patch({ [k]: v, scores: undefined, peak: undefined })
+                    }
                   >
                     {delta > 0 ? "+" : ""}
                     {delta}s
@@ -193,7 +201,9 @@ export function Editor({
           </div>
         ))}
         <p className="muted mt-3">
-          Preview approximates effects. Audio normalization applies on export.
+          Edits snap to the nearest word. Recheck the hook and SEO after
+          trimming. Preview approximates effects. Audio normalization applies on
+          export.
         </p>
       </section>
       <section className="card">

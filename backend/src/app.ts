@@ -7,6 +7,7 @@ import { z } from "zod";
 import { Project, MinistryProfile } from "./models.js";
 import { project, input, short } from "./schema.js";
 import { analyze, Invalid, gemini } from "./analysis.js";
+import { transcribe } from "./speech.js";
 export const app = express();
 app.use(helmet());
 app.get("/health", (_, res) => {
@@ -20,6 +21,16 @@ app.use(
   "/api",
   rateLimit({ limit: 60, windowMs: 60000 }),
   express.json({ limit: "4mb" }),
+);
+app.post(
+  "/api/transcribe",
+  rateLimit({ limit: 20, windowMs: 60000 }),
+  express.raw({ type: "application/octet-stream", limit: 2880000 }),
+  async (req, res) => {
+    res
+      .set("Cache-Control", "no-store")
+      .json(await transcribe(req.body, req.query.language));
+  },
 );
 app.post("/api/analyze-transcript", async (req, res) => {
   res.json(await analyze(input.parse(req.body)));
@@ -111,14 +122,12 @@ const handler: express.ErrorRequestHandler = (err, _req, res, _next) => {
     err.status === 400 ||
     err.status === 413
   ) {
-    res
-      .status(err.status === 413 ? 413 : 400)
-      .json({
-        error:
-          err instanceof Invalid
-            ? err.message
-            : "Check input fields, lengths and timestamps.",
-      });
+    res.status(err.status === 413 ? 413 : 400).json({
+      error:
+        err instanceof Invalid
+          ? err.message
+          : "Check input fields, lengths and timestamps.",
+    });
     return;
   }
   res.status(503).json({ error: "Service unavailable. Please retry." });
