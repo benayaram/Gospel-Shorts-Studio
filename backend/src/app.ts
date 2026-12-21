@@ -1,0 +1,126 @@
+import express from "express";
+import helmet from "helmet";
+import { rateLimit } from "express-rate-limit";
+import { createHash } from "node:crypto";
+import mongoose from "mongoose";
+import { z } from "zod";
+import { Project, MinistryProfile } from "./models.js";
+import { project, input, short } from "./schema.js";
+import { analyze, Invalid, gemini } from "./analysis.js";
+export const app = express();
+app.use(helmet());
+app.get("/health", (_, res) => {
+  const ready =
+    !process.env.MONGODB_URI || mongoose.connection.readyState === 1;
+  res
+    .status(ready ? 200 : 503)
+    .json({ ready, storage: process.env.MONGODB_URI ? "atlas" : "browser" });
+});
+app.use(
+  "/api",
+  rateLimit({ limit: 60, windowMs: 60000 }),
+  express.json({ limit: "4mb" }),
+);
+app.post("/api/analyze-transcript", async (req, res) => {
+  res.json(await analyze(input.parse(req.body)));
+});
+app.post(
+  "/api/generate-thumbnail",
+  rateLimit({ limit: 12, windowMs: 60000 }),
+  async (req, res) => {
+    const { topic, hookText, aspect } = z
+      .strictObject({
+        topic: short,
+        hookText: short,
+        aspect: z.enum(["9:16", "16:9"]),
+      })
+      .parse(req.body);
+    const prompt =
+      "Create a cinematic " +
+      aspect +
+      " Gospel thumbnail. Golden sunrise over blue mountains, dramatic light, readable high-contrast typography. Topic: " +
+      topic +
+      ". Exact headline: " +
+      hookText;
+    let imageUrl = null;
+    if (process.env.GEMINI_API_KEY)
+      try {
+        const parts = await gemini(
+          process.env.GEMINI_IMAGE_MODEL || "gemini-2.5-flash-image",
+          prompt,
+          {
+            responseModalities: ["TEXT", "IMAGE"],
+            imageConfig: { aspectRatio: aspect },
+          },
+        );
+        const image = parts.find((x) => x.inlineData)?.inlineData;
+        if (image && /^image\/(png|jpeg|webp)$/.test(image.mimeType))
+          imageUrl = "data:" + image.mimeType + ";base64," + image.data;
+      } catch {
+        console.warn("Using canvas fallback");
+      }
+    res.json({ prompt, imageUrl });
+  },
+);
+app.use("/api/projects", (req, res, next) => {
+  const token = req.get("authorization")?.replace(/^Bearer /, "");
+  if (!token || !z.uuid().safeParse(token).success) {
+    res.sendStatus(401);
+    return;
+  }
+  res.locals.owner = createHash("sha256").update(token).digest("hex");
+  next();
+});
+app.post("/api/projects", async (req, res) => {
+  const data = project.parse(req.body);
+  const owner = res.locals.owner;
+  if (process.env.MONGODB_URI) {
+    await MinistryProfile.updateOne(
+      { owner },
+      { $set: data.profile },
+      { upsert: true },
+    );
+    await Project.updateOne(
+      { owner, id: data.id },
+      { $set: data },
+      { upsert: true },
+    );
+  }
+  res.json({ storage: process.env.MONGODB_URI ? "atlas" : "browser" });
+});
+app.get("/api/projects", async (_, res) => {
+  res
+    .set("Cache-Control", "private, no-store")
+    .json(
+      process.env.MONGODB_URI
+        ? await Project.find(
+            { owner: res.locals.owner },
+            "-owner -_id -__v -createdAt -updatedAt",
+          )
+            .sort({ updatedAt: -1 })
+            .limit(10)
+            .lean()
+        : [],
+    );
+});
+const handler: express.ErrorRequestHandler = (err, _req, res, _next) => {
+  if (res.headersSent) return _next(err);
+  if (
+    err instanceof Invalid ||
+    err instanceof z.ZodError ||
+    err.status === 400 ||
+    err.status === 413
+  ) {
+    res
+      .status(err.status === 413 ? 413 : 400)
+      .json({
+        error:
+          err instanceof Invalid
+            ? err.message
+            : "Check input fields, lengths and timestamps.",
+      });
+    return;
+  }
+  res.status(503).json({ error: "Service unavailable. Please retry." });
+};
+app.use(handler);

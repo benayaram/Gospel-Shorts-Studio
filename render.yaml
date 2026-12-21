@@ -1,0 +1,10 @@
+services:
+  - type: web
+    name: holy-word-api
+    runtime: node
+    buildCommand: npm ci --include=dev --workspace=backend --include-workspace-root && npm run build -w backend
+    startCommand: npm start -w backend
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_VERSION
+        value: "24"
