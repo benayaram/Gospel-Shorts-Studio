@@ -15,74 +15,19 @@ import {
   limits,
   type Proposal,
 } from "./clipping.js";
+import { gemini, Invalid, SourceRequired } from "./provider.js";
+import { youtubeSource, videoHighlights } from "./youtube.js";
 type Input = z.infer<typeof input>;
-export class Invalid extends Error {}
-export async function gemini(
-  model: string,
-  prompt: string,
-  config: object,
-  audio?: Buffer,
-) {
-  const res = await fetch(
-    "https://generativelanguage.googleapis.com/v1beta/models/" +
-      encodeURIComponent(model) +
-      ":generateContent",
-    {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        "x-goog-api-key": process.env.GEMINI_API_KEY!,
-      },
-      body: JSON.stringify({
-        contents: [
-          {
-            parts: [
-              { text: prompt },
-              ...(audio
-                ? [
-                    {
-                      inlineData: {
-                        mimeType: "audio/wav",
-                        data: audio.toString("base64"),
-                      },
-                    },
-                  ]
-                : []),
-            ],
-          },
-        ],
-        generationConfig: config,
-      }),
-      signal: AbortSignal.timeout(55000),
-    },
-  );
-  if (!res.ok) throw new Error("Provider unavailable");
-  return (await res.json()).candidates[0].content.parts as {
-    text?: string;
-    inlineData?: { mimeType: string; data: string };
-  }[];
-}
-function youtubeId(url: string) {
-  try {
-    const u = new URL(url);
-    if (
-      u.protocol !== "https:" ||
-      !/^(?:(?:www\.|m\.)?youtube\.com|youtu\.be)$/.test(u.hostname)
-    )
-      return;
-    const id = u.searchParams.get("v") || u.pathname.split("/").pop();
-    if (id && /^[\w-]{11}$/.test(id)) return id;
-  } catch {
-    return;
-  }
-}
 function seconds(t: string) {
   return t
     .replace(",", ".")
     .split(":")
     .reduce((n, v) => n * 60 + Number(v), 0);
 }
-async function timeline({ url, transcript, duration, words: timed }: Input) {
+async function timeline(
+  { url, transcript, duration, words: timed }: Input,
+  videoId?: string,
+) {
   const words: Word[] = [];
   function add(line: string, start: number, length: number) {
     const parts = line
@@ -98,8 +43,7 @@ async function timeline({ url, transcript, duration, words: timed }: Input) {
       }),
     );
   }
-  if (url && !youtubeId(url))
-    throw new Invalid("Enter a valid HTTPS YouTube video URL.");
+
   let timing = "Cue timing · estimated words";
   if (timed) {
     if (transcript || url) throw new Invalid("Use a single transcript source.");
@@ -122,24 +66,25 @@ async function timeline({ url, transcript, duration, words: timed }: Input) {
       timing = "Estimated timing · review cuts before export";
       add(transcript, 0, duration || transcript.split(/\s+/).length / 2.4);
     }
-  } else if (url) {
+  } else if (videoId) {
+    const signal = AbortSignal.timeout(8000);
     try {
-      const rows = await YoutubeTranscript.fetchTranscript(youtubeId(url)!, {
-        fetch: (u, o) => fetch(u, { ...o, signal: AbortSignal.timeout(15000) }),
+      const rows = await YoutubeTranscript.fetchTranscript(videoId, {
+        fetch: (u, o) => fetch(u, { ...o, signal }),
       });
       const scale = rows.some((r) => r.duration > 100) ? 1000 : 1;
-      for (const row of rows)
-        add(row.text, row.offset / scale, row.duration / scale);
+      for (const [i, row] of rows.entries()) {
+        const next = rows[i + 1]?.offset ?? Infinity;
+        const end = Math.min(next, row.offset + row.duration);
+        if (end > row.offset)
+          add(row.text, row.offset / scale, (end - row.offset) / scale);
+      }
     } catch {
-      throw new Invalid(
-        "YouTube captions unavailable. Attach your video and paste a transcript or SRT.",
-      );
+      throw new Invalid("Cannot load captions.");
     }
   }
   if (!words.length)
-    throw new Invalid(
-      "No captions found. Paste a transcript or SRT for your video.",
-    );
+    throw new Invalid("Choose a video or enter a YouTube link to start.");
   if (
     words.length > 40000 ||
     words.some(
@@ -192,12 +137,38 @@ function metadata(p: Profile, topic: string, ref: string) {
   };
 }
 export async function analyze(data: Input) {
-  const { words, timing } = await timeline(data);
-  const units = lines(words),
-    highlights = peaks(data.levels);
   const ai =
     data.method === "ai" ||
     (data.method === "auto" && !!process.env.GEMINI_API_KEY);
+  const source = data.url ? youtubeSource(data.url) : undefined;
+  const urlOnly = source && !data.transcript && !data.words;
+  async function resolveSource(): Promise<{
+    words: Word[];
+    timing: string;
+    direct?: Proposal[];
+  }> {
+    if (!urlOnly) return timeline(data);
+    try {
+      const result = await timeline(data, source.id);
+      const span = result.words.at(-1)!.end - result.words[0].start;
+      if (ai ? span >= limits[data.length][0] : lines(result.words).length >= 3)
+        return result;
+    } catch (error) {
+      if (!(error instanceof Invalid)) throw error;
+    }
+    if (!ai || !process.env.GEMINI_API_KEY) {
+      throw new SourceRequired(
+        !ai && process.env.GEMINI_API_KEY
+          ? "This link has no usable captions. Choose AI clipping to analyze the recording, or use the video file."
+          : "This link needs video analysis. Use the video file with Basic mode, or enable GEMINI_API_KEY on the server.",
+      );
+    }
+    return videoHighlights(data, source.uri);
+  }
+  const { words, timing, direct } = await resolveSource();
+  const units = lines(words),
+    highlights = peaks(data.levels);
+  const sourceUrl = source?.uri;
   if (!ai && units.length < 3)
     throw new Invalid(
       "Include at least three complete thoughts with sentence punctuation or pauses.",
@@ -247,6 +218,15 @@ export async function analyze(data: Input) {
       selected: false,
     };
   }
+  if (direct) {
+    return {
+      words,
+      timing,
+      sourceUrl,
+      mode: "Gemini · YouTube video",
+      clips: direct.map((c) => clip(c.first, c.last, c)),
+    };
+  }
   if (ai) {
     if (!process.env.GEMINI_API_KEY)
       throw new Invalid(
@@ -288,6 +268,7 @@ export async function analyze(data: Input) {
       return {
         words,
         timing,
+        sourceUrl,
         mode: "Gemini · AI clipping",
         clips: selected.map((c) => clip(c.first, c.last, c)),
       };
@@ -328,6 +309,7 @@ export async function analyze(data: Input) {
   return {
     words,
     timing,
+    sourceUrl,
     mode: "Basic · sentence cuts without AI",
     clips: clips.sort((a, b) => score(b) - score(a)).slice(0, data.count),
   };

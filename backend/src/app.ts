@@ -6,10 +6,16 @@ import mongoose from "mongoose";
 import { z } from "zod";
 import { Project, MinistryProfile } from "./models.js";
 import { project, input, short } from "./schema.js";
-import { analyze, Invalid, gemini } from "./analysis.js";
+import { analyze } from "./analysis.js";
+import { Invalid, SourceRequired, gemini } from "./provider.js";
 import { transcribe } from "./speech.js";
 export const app = express();
 app.use(helmet());
+// Configure only for a known reverse proxy chain. Express otherwise uses the peer IP.
+if (/^[1-5]$/.test(process.env.TRUST_PROXY_HOPS || "")) {
+  app.set("trust proxy", Number(process.env.TRUST_PROXY_HOPS));
+}
+const throttled = { error: "Too many requests. Wait a minute and retry." };
 app.get("/health", (_, res) => {
   const ready =
     !process.env.MONGODB_URI || mongoose.connection.readyState === 1;
@@ -19,12 +25,12 @@ app.get("/health", (_, res) => {
 });
 app.use(
   "/api",
-  rateLimit({ limit: 60, windowMs: 60000 }),
+  rateLimit({ limit: 60, windowMs: 60000, message: throttled }),
   express.json({ limit: "4mb" }),
 );
 app.post(
   "/api/transcribe",
-  rateLimit({ limit: 20, windowMs: 60000 }),
+  rateLimit({ limit: 20, windowMs: 60000, message: throttled }),
   express.raw({ type: "application/octet-stream", limit: 2880000 }),
   async (req, res) => {
     res
@@ -32,12 +38,23 @@ app.post(
       .json(await transcribe(req.body, req.query.language));
   },
 );
-app.post("/api/analyze-transcript", async (req, res) => {
-  res.json(await analyze(input.parse(req.body)));
-});
+app.post(
+  "/api/analyze-transcript",
+  rateLimit({
+    limit: 12,
+    windowMs: 60000,
+    message: throttled,
+    skip: (req) => !req.body?.url,
+  }),
+  async (req, res) => {
+    res
+      .set("Cache-Control", "no-store")
+      .json(await analyze(input.parse(req.body)));
+  },
+);
 app.post(
   "/api/generate-thumbnail",
-  rateLimit({ limit: 12, windowMs: 60000 }),
+  rateLimit({ limit: 12, windowMs: 60000, message: throttled }),
   async (req, res) => {
     const { topic, hookText, aspect } = z
       .strictObject({
@@ -123,6 +140,7 @@ const handler: express.ErrorRequestHandler = (err, _req, res, _next) => {
     err.status === 413
   ) {
     res.status(err.status === 413 ? 413 : 400).json({
+      ...(err instanceof SourceRequired ? { code: "SOURCE_REQUIRED" } : {}),
       error:
         err instanceof Invalid
           ? err.message

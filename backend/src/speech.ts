@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { gemini, Invalid } from "./analysis.js";
+import { gemini, Invalid } from "./provider.js";
 import { profile, type Word } from "./schema.js";
 
 // Clients send only mono signed PCM16 at 16 kHz, in 90-second pieces.
@@ -120,7 +120,9 @@ export async function transcribe(pcm: unknown, lang: unknown) {
   )
     throw new Invalid("Expected up to 90 seconds of mono PCM16 audio.");
   if (!process.env.GROQ_API_KEY && !process.env.GEMINI_API_KEY)
-    throw new Invalid("Cloud transcription unavailable. Paste timed captions.");
+    throw new Invalid(
+      "Cloud transcription needs GROQ_API_KEY or GEMINI_API_KEY on the server. Try local transcription on the website.",
+    );
   try {
     const { rows, engine } = await recognize(wav(pcm), language);
     const words: Word[] = [];
@@ -143,7 +145,7 @@ export async function transcribe(pcm: unknown, lang: unknown) {
     return { words, engine };
   } catch {
     throw new Invalid(
-      "Speech recognition failed. Retry or paste timed captions.",
+      "Speech recognition failed. Retry or use local transcription on the website.",
     );
   }
 }

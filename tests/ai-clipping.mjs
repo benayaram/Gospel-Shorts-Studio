@@ -1,5 +1,5 @@
 // Run after building both workspaces with the web server running on port 3000.
-// Only Gemini is simulated. Chromium decodes, analyzes and renders the source file.
+// External video, speech and AI providers are simulated. Chromium decodes and renders a real file.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -46,9 +46,25 @@ const idea = {
 };
 const prompts = [];
 const original = globalThis.fetch;
+const link = "https://www.youtube.com/live/O7ezYlMri3w?si=example";
+const watch = "https://www.youtube.com/watch?v=O7ezYlMri3w";
+let rejectVideo = false,
+  audioCalls = 0;
+
 globalThis.fetch = async (url, opts) => {
+  if (url.includes("youtube.com")) return new Response(null, { status: 403 });
   assert.ok(url.startsWith("https://generativelanguage.googleapis.com/"));
   const parts = JSON.parse(opts.body).contents[0].parts;
+  if (parts[0]?.fileData) {
+    assert.equal(parts[0].fileData.fileUri, watch);
+    if (rejectVideo) return new Response(null, { status: 403 });
+    const { first, last, ...suggestion } = idea;
+    const value = [{ ...suggestion, cues: fixture.slice(1) }];
+    return Response.json({
+      candidates: [{ content: { parts: [{ text: JSON.stringify(value) }] } }],
+    });
+  }
+  if (parts[1]?.inlineData) audioCalls++;
   if (parts.length === 1) prompts.push(parts[0].text);
   return Response.json({
     candidates: [
@@ -84,7 +100,32 @@ try {
     "aac",
     file,
   ]);
-  for (const cloud of [false, true]) {
+  const longFile = join(source, "sermon.mp4");
+  execFileSync("ffmpeg", [
+    "-loglevel",
+    "error",
+    "-stream_loop",
+    "8",
+    "-i",
+    file,
+    "-t",
+    "104",
+    "-c",
+    "copy",
+    longFile,
+  ]);
+  for (const scenario of [
+    "long",
+    "youtube",
+    "recovery",
+    "local",
+    "srt",
+    "cloud",
+  ]) {
+    const cloud = scenario === "cloud" || scenario === "long";
+    rejectVideo = scenario === "recovery";
+    const before = audioCalls;
+
     const page = await browser.newPage({
       viewport: { width: 390, height: 844 },
     });
@@ -92,19 +133,95 @@ try {
     page.on("pageerror", (err) => console.error(err));
     await page.route("**/api/**", async (route) => {
       const u = new URL(route.request().url());
+      if (u.pathname === "/api/transcribe")
+        assert.ok(route.request().postDataBuffer().length <= 90 * 16000 * 2);
       const res = await route.fetch({
         url:
           "http://127.0.0.1:" + server.address().port + u.pathname + u.search,
       });
-      if (!res.ok()) console.error(await res.text());
+      if (!res.ok() && !rejectVideo)
+        console.error(
+          u.pathname,
+          res.status(),
+          route.request().postDataBuffer()?.length,
+          await res.text(),
+        );
       await route.fulfill({ response: res });
     });
     await page.goto("http://localhost:3000");
     await page.waitForLoadState("networkidle");
-    await page.locator("input[type=file]").setInputFiles(file);
     await page.getByLabel("Clip length").selectOption("short");
+    if (scenario === "youtube" || scenario === "recovery") {
+      await page.getByText("YouTube URL", { exact: true }).click();
+      await page.getByLabel("YouTube video URL").fill(link);
+      await page.getByText("Find peak moments").click();
+      if (!rejectVideo) {
+        await page.getByText("86/100 · Recommended").waitFor();
+        assert.equal(
+          await page.getByText(/Open at 2s/).getAttribute("href"),
+          watch + "&t=2s",
+        );
+        await page.route("https://www.youtube.com/embed/**", (route) =>
+          route.fulfill({ body: "test player", contentType: "text/html" }),
+        );
+        await page.getByText("Preview on YouTube").click();
+        assert.match(
+          await page.locator("iframe").getAttribute("src"),
+          /start=2&end=12/,
+        );
+        assert.ok(
+          await page.getByText("Edit clip", { exact: true }).isDisabled(),
+        );
+        await page.locator("article input").check();
+        await page.getByText("Save project").click();
+        await page.getByText(/Project saved/).waitFor();
+        await page.reload();
+        await page.waitForLoadState("networkidle");
+        await page.getByLabel("My projects").click();
+        await page.getByText(/O7ezYlMri3w/).click();
+        await page.getByText("Preview on YouTube").waitFor();
+        await page.locator("input[type=file]").setInputFiles(file);
+        await page.getByText("Preview cut").click();
+        await page.waitForFunction(
+          () => document.querySelector("video")?.currentTime === 2,
+        );
+        await page.getByText("Edit clip", { exact: true }).click();
+        await page.getByText("Review queue").click();
+        await page.getByText("Render clips").click();
+        await page
+          .getByText("9:16 and duration verified")
+          .waitFor({ timeout: 180000 });
+        console.log(
+          "No captions: canonical URL, preview bounds, save, reconnect and MP4 verified",
+        );
+        await page.close();
+        continue;
+      }
+      await page.getByText("Choose recording").waitFor();
+      assert.equal(await page.locator("details[open]").count(), 0);
+    }
+    if (scenario === "local" || rejectVideo) {
+      const chunks = fixture.map((c) => ({
+        timestamp: [c.start, c.end],
+        text: c.text,
+      }));
+      await page.route("**/core/transformers.min.js", (route) =>
+        route.fulfill({
+          contentType: "application/javascript",
+          body: rejectVideo
+            ? 'throw Error("offline");'
+            : 'export const env={backends:{onnx:{wasm:{}}}}; export async function pipeline(){return async(audio)=>{if(!audio.some(v=>v>0))throw Error("No PCM");return {chunks:' +
+              JSON.stringify(chunks) +
+              "}}}",
+        }),
+      );
+    }
+    await page
+      .locator("input[type=file]")
+      .first()
+      .setInputFiles(scenario === "long" ? longFile : file);
     if (cloud) await page.getByLabel("Use cloud transcription").check();
-    else {
+    if (scenario === "srt") {
       await page.getByText("Paste transcript or captions").click();
       await page
         .locator("textarea")
@@ -123,7 +240,22 @@ try {
         );
     }
     await page.getByText("Find peak moments").click();
+    if (rejectVideo) {
+      await page.getByText("Transcribe audio in the cloud and retry").waitFor();
+      assert.equal(audioCalls, before);
+      await page.getByText("Transcribe audio in the cloud and retry").click();
+    }
     await page.getByText("86/100 · Recommended").waitFor();
+    if (scenario === "long") {
+      assert.equal(audioCalls - before, 2);
+      assert.match(prompts.at(-1), /92,97,"Why do we feel alone/);
+      console.log(
+        "Two audio sections decoded with absolute timestamps verified",
+      );
+      await page.close();
+      continue;
+    }
+    assert.equal(audioCalls - before, cloud || rejectVideo ? 1 : 0);
     assert.match(prompts.at(-1), /"second":5/);
     await page.getByText("Preview cut").click();
     await page.waitForFunction(
@@ -157,7 +289,7 @@ try {
     console.log(
       cloud
         ? "Audio extraction, transcription request, scoring and 10s MP4 verified"
-        : "SRT timing, sound peak and preview verified",
+        : scenario + " timing, sound peak and preview verified",
     );
     await page.close();
   }

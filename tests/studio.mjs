@@ -72,12 +72,50 @@ try {
         "Faith and hope",
       );
     }
+    await page
+      .context()
+      .grantPermissions(["clipboard-read", "clipboard-write"]);
+    const copies = page.getByRole("button", { name: "Copy", exact: true });
+    assert.equal(await copies.count(), 6);
+    await copies.first().click();
+    await page.getByText("Copied", { exact: true }).waitFor();
+    assert.ok(await page.evaluate(() => navigator.clipboard.readText()));
+    const style = page.getByLabel("Caption style");
+    await style.selectOption(mobile ? "telugu_display" : "clean_box");
+    for (const effect of [
+      "Punch zoom",
+      "Warm gospel grade",
+      "Normalize audio",
+      "@holyword watermark",
+    ]) {
+      const box = page.getByLabel(effect);
+      assert.ok(await box.isChecked());
+      await box.uncheck();
+      if (mobile) await box.check();
+    }
+    if (!mobile) await page.getByLabel("Thumbnail ratio").selectOption("16:9");
     await click("Generate");
     await page.getByText("Download PNG").waitFor();
+    const pngDownload = page.waitForEvent("download");
+    await click("Download PNG");
+    const png = readFileSync(await (await pngDownload).path());
+    assert.equal(png.readUInt32BE(16), mobile ? 720 : 1280);
+    assert.equal(png.readUInt32BE(20), mobile ? 1280 : 720);
     await click("Review queue");
     await click("Render clips");
     const all = page.getByText("Download all (.ZIP)");
     await all.waitFor({ timeout: 180000 });
+    const seoDownload = page.waitForEvent("download");
+    await page.getByText("TXT", { exact: true }).first().click();
+    const seo = JSON.parse(
+      readFileSync(await (await seoDownload).path(), "utf8"),
+    );
+    assert.ok(
+      seo.pinnedComment &&
+        seo.hashtags &&
+        seo.description &&
+        seo.titles.length === 3,
+    );
     const d = page.waitForEvent("download");
     await all.click();
     const zip = await JSZip.loadAsync(readFileSync(await (await d).path()));

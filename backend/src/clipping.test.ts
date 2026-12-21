@@ -206,3 +206,168 @@ test("verbatim anchors trim an unpunctuated line and reject invented words", asy
     .send({ ...body, transcript, duration: 54 })
     .expect(400);
 });
+
+const url = "https://www.youtube.com/live/O7ezYlMri3w?si=share-parameter";
+const link = { profile, method: "ai", url, length: "short", count: 3 };
+const recording = "https://www.youtube.com/watch?v=O7ezYlMri3w";
+const videoIdea = {
+  topic: idea.topic,
+  hookText: idea.hookText,
+  whyItWorks: idea.whyItWorks,
+  seoMetadata: idea.seoMetadata,
+  scores,
+};
+const excerpt = {
+  ...videoIdea,
+  cues: [
+    { start: 71, end: 76, text: "Why pray when you feel alone?" },
+    { start: 76, end: 81, text: "Grace meets you in silence." },
+  ],
+};
+function withoutCaptions(result: unknown) {
+  const getPayload = model(result);
+  const provider = globalThis.fetch;
+  globalThis.fetch = async (u, options) =>
+    String(u).includes("youtube.com")
+      ? new Response(null, { status: 403 })
+      : provider(u, options);
+  return getPayload;
+}
+test("completed live URL without captions sends only the canonical video to Gemini and saves sorted excerpts in ranked order", async () => {
+  const early = {
+    ...videoIdea,
+    topic: "Hope",
+    hookText: "Where do we find hope?",
+    scores: { ...scores, hook: 18 },
+    cues: [
+      { start: 1, end: 6, text: "Can we find hope?" },
+      { start: 6, end: 11, text: "Read John 3:16." },
+    ],
+  };
+  const payload = withoutCaptions([
+    early,
+    excerpt,
+    { ...excerpt, topic: "Repeated", hookText: "Another cut here" },
+  ]);
+  const { body: r } = await request(app).post(route).send(link).expect(200);
+  assert.equal(r.sourceUrl, recording);
+  assert.deepEqual(payload().contents[0].parts[0], {
+    fileData: { fileUri: recording },
+  });
+  assert.doesNotMatch(JSON.stringify(payload()), /share-parameter|LINE IDs/);
+  assert.equal(r.words[0].start, 1);
+  assert.equal(r.words.at(-1).end, 81);
+  assert.deepEqual(
+    r.clips.map((c: { startTime: number }) => c.startTime),
+    [71, 1],
+  );
+  assert.match(r.clips[1].scriptureRef, /John 3:16/);
+  assert.doesNotMatch(r.clips[0].scriptureRef, /John/);
+  await request(app)
+    .post("/api/projects")
+    .set("Authorization", "Bearer " + crypto.randomUUID())
+    .send({
+      id: crypto.randomUUID(),
+      profile,
+      words: r.words,
+      clips: r.clips,
+      source: r.sourceUrl,
+    })
+    .expect(200);
+});
+test("empty, unsafe or discontinuous video suggestions offer a recording, never invented clips", async () => {
+  withoutCaptions([
+    { ...excerpt, cues: [] },
+    { ...excerpt, cues: [{ start: 5, end: 4, text: "Invalid." }] },
+    {
+      ...excerpt,
+      cues: [
+        { start: 1, end: 5, text: "Hello." },
+        { start: 4, end: 12, text: "Overlap." },
+      ],
+    },
+    {
+      ...excerpt,
+      cues: [
+        { start: 0, end: 1, text: "Hello." },
+        { start: 15, end: 18, text: "Long gap." },
+      ],
+    },
+    { ...excerpt, cues: [{ start: 2, end: 20, text: "Stretched." }] },
+    { ...excerpt, scores: { ...scores, hook: 0, payoff: 0 } },
+  ]);
+  const { body: r } = await request(app).post(route).send(link).expect(400);
+  assert.equal(r.code, "SOURCE_REQUIRED");
+  assert.doesNotMatch(r.error, /paste/i);
+});
+test("no API key, Basic, private video and quota errors all have recovery guidance", async () => {
+  for (const scenario of ["key", "basic", "private", "quota"]) {
+    let videoCalls = 0;
+    if (scenario !== "key") process.env.GEMINI_API_KEY = "test-only";
+    globalThis.fetch = async (url) => {
+      if (String(url).includes("youtube.com")) return new Response("");
+      videoCalls++;
+      return new Response(null, { status: scenario === "quota" ? 429 : 403 });
+    };
+    const { body: r } = await request(app)
+      .post(route)
+      .send({ ...link, method: scenario === "basic" ? "basic" : "ai" })
+      .expect(400);
+    assert.equal(r.code, "SOURCE_REQUIRED");
+    assert.equal(videoCalls, ["key", "basic"].includes(scenario) ? 0 : 1);
+    assert.doesNotMatch(r.error, /paste/i);
+    if (scenario === "quota") assert.match(r.error, /quota/i);
+  }
+});
+test("URL validation rejects lookalikes and unsupported resources before any external request", async () => {
+  let requests = 0;
+  globalThis.fetch = async () => {
+    requests++;
+    return new Response("");
+  };
+  for (const source of [
+    "https://youtube.com.evil.test/live/O7ezYlMri3w",
+    "https://youtube.com:9000/live/O7ezYlMri3w",
+    "https://user@youtube.com/watch?v=O7ezYlMri3w",
+    "https://youtube.com/playlist?v=O7ezYlMri3w",
+    "https://youtu.be/x",
+  ]) {
+    await request(app)
+      .post(route)
+      .send({ ...link, url: source })
+      .expect(400);
+  }
+  assert.equal(requests, 0);
+});
+test("captioned URLs keep speech timing in seconds and skip video analysis", async () => {
+  const get = model([{ ...idea, first: 0, last: 1 }]);
+  const provider = globalThis.fetch;
+  globalThis.fetch = async (u, options) => {
+    if (String(u).includes("youtubei/"))
+      return Response.json({
+        captions: {
+          playerCaptionsTracklistRenderer: {
+            captionTracks: [
+              {
+                baseUrl: "https://www.youtube.com/api/timedtext",
+                languageCode: "en",
+              },
+            ],
+          },
+        },
+      });
+    if (String(u).includes("timedtext"))
+      return new Response(
+        '<p t="2000" d="5000">Why pray when you feel alone?</p><p t="7000" d="5000">Grace meets you in silence.</p>',
+      );
+    return provider(u, options);
+  };
+  const r = await request(app)
+    .post(route)
+    .send({ ...link, url: "https://youtu.be/O7ezYlMri3w?t=80" })
+    .expect(200);
+  assert.equal(r.body.sourceUrl, recording);
+  assert.equal(r.body.clips[0].startTime, 2);
+  assert.equal(r.body.clips[0].endTime, 12);
+  assert.equal(get().contents[0].parts.length, 1);
+});
