@@ -6,6 +6,8 @@ import 'package:flutter/services.dart';
 import 'package:ffmpeg_kit_flutter_new/ffmpeg_kit.dart';
 import 'package:ffmpeg_kit_flutter_new/return_code.dart';
 import 'api.dart';
+import 'clipping.dart';
+import 'package:ffmpeg_kit_flutter_new/ffprobe_kit.dart';
 
 String stamp(num t) {
   final n = (t.clamp(0, 28800) * 100).round();
@@ -79,8 +81,7 @@ Future<void> render(
     'scale=720:1280',
     'setsar=1',
     'fps=30',
-    if (c['punchZoom'])
-      "zoompan=z='1+0.055*max(0,sin(on*PI/90))':x='iw/2-iw/zoom/2':y='ih/2-ih/zoom/2':d=1:s=720x1280:fps=30",
+    if (c['punchZoom']) framing(words, c),
     if (c['gospelColorGrade']) 'colorbalance=rm=.06:bm=-.04',
     'ass=${ass.path}:fontsdir=${fonts.path}',
   ];
@@ -113,6 +114,21 @@ Future<void> render(
   ]);
   if (!ReturnCode.isSuccess(await session.getReturnCode()))
     throw Exception('Render failed. Check source video and free space.');
+  final probe = await FFprobeKit.getMediaInformation('$stem.mp4');
+  final info = probe.getMediaInformation();
+  final stream = info
+      ?.getStreams()
+      .where((s) => s.getType() == 'video')
+      .firstOrNull;
+  final seconds = double.tryParse(info?.getDuration() ?? '');
+  if (stream?.getWidth() != 720 ||
+      stream?.getHeight() != 1280 ||
+      seconds == null ||
+      !seconds.isFinite ||
+      (seconds - (c['endTime'] - c['startTime'])).abs() > .25)
+    throw Exception(
+      'Output size or duration failed verification. Check the source video.',
+    );
 }
 
 Future<Uint8List> cover(Data c, [String? url]) async {

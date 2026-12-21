@@ -9,6 +9,8 @@ import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:archive/archive_io.dart';
 import 'api.dart';
+import 'clipping.dart';
+import 'moment_card.dart';
 import 'render.dart';
 
 void main() => runApp(
@@ -47,10 +49,20 @@ class _StudioState extends State<Studio> {
     'audience': 'Youth and young adults',
     'url': '',
     'transcript': '',
+    'focus': '',
   }.map((k, v) => MapEntry(k, TextEditingController(text: v)));
   String language = 'English', status = '', mode = '';
   int step = 0, index = 0;
   Data? project;
+  String method = 'AI clipping', length = '20–45 seconds', count = '5';
+  bool cloud = false;
+  SoundScan? audio;
+  String? scannedLanguage;
+  Data? reviewing;
+  void progress(String text) {
+    if (mounted) setState(() => status = text);
+  }
+
   VideoPlayerController? player;
   String? source;
   final images = <Data, Uint8List>{};
@@ -105,6 +117,10 @@ class _StudioState extends State<Studio> {
     setState(() {
       dirty = true;
       c[key] = v;
+      if (key == 'startTime' || key == 'endTime') {
+        c.remove('scores');
+        c.remove('peak');
+      }
       files.clear();
       if (key == 'aspect' || key == 'hookText') images.remove(c);
     });
@@ -128,14 +144,18 @@ class _StudioState extends State<Studio> {
     await player?.dispose();
     player = next;
     source = path;
+    audio = null;
+    cloud = false;
     files.clear();
     next.addListener(() {
-      if (step == 2 &&
-          next.value.isPlaying &&
-          next.value.position.inMilliseconds >=
-              chosen[index]['endTime'] * 1000) {
+      if (!next.value.isPlaying) return;
+      final active = reviewing ?? (step == 2 ? chosen[index] : null);
+      if (active != null &&
+          next.value.position.inMilliseconds >= active['endTime'] * 1000) {
         next.pause();
-        seek();
+        next.seekTo(
+          Duration(milliseconds: (active['startTime'] * 1000).round()),
+        );
       }
     });
     if (step == 2) seek();
@@ -148,12 +168,42 @@ class _StudioState extends State<Studio> {
     };
     final url = fields['url']!.text.trim(),
         text = fields['transcript']!.text.trim();
-    if (text.isEmpty && url.isEmpty)
-      throw Exception('Paste captions or a YouTube link.');
+    final fromAudio = cloud && source != null && text.isEmpty && url.isEmpty;
+    if (!fromAudio && text.isEmpty && url.isEmpty)
+      throw Exception(
+        'Paste captions or a YouTube link, or enable cloud transcription for local video.',
+      );
+    if (duration > 28800)
+      throw Exception('Choose a source of up to eight hours.');
+    final ai = method == 'AI clipping';
+    if (source != null &&
+        (ai || fromAudio) &&
+        (audio == null ||
+            scannedLanguage != language ||
+            (fromAudio && audio!.words.isEmpty))) {
+      audio = await scanAudio(
+        api,
+        source!,
+        duration,
+        language,
+        fromAudio,
+        progress,
+      );
+      scannedLanguage = language;
+    }
+    progress(
+      ai ? 'Scoring hooks, context and payoffs…' : 'Finding sentence cuts…',
+    );
     final data = await api.request('analyze-transcript', {
       'profile': profile,
       'url': url,
       'transcript': text,
+      'method': ai ? 'ai' : 'basic',
+      'length': lengths[length],
+      'count': int.parse(count),
+      'focus': fields['focus']!.text.trim(),
+      if (fromAudio) 'words': audio!.words,
+      if (audio != null && ai) 'levels': audio!.levels,
       if (duration > 0) 'duration': duration,
     });
     final name = url.isNotEmpty ? url : source?.split('/').last ?? 'Transcript';
@@ -164,7 +214,12 @@ class _StudioState extends State<Studio> {
       'words': data['words'],
       'clips': data['clips'],
     };
-    mode = "${data['mode']} · ${data['timing']}";
+    mode = [
+      data['mode'],
+      fromAudio ? audio!.engine : data['timing'],
+      if (ai && audio != null && audio!.levels.isNotEmpty)
+        'Audio energy analyzed',
+    ].join(' · ');
     images.clear();
     files.clear();
     dirty = true;
@@ -217,6 +272,8 @@ class _StudioState extends State<Studio> {
     await player?.dispose();
     player = null;
     source = null;
+    audio = null;
+    cloud = false;
     images.clear();
     files.clear();
     for (final k in fields.keys) {
@@ -229,7 +286,41 @@ class _StudioState extends State<Studio> {
     move(1);
   }
 
+  Future<void> watch(Data c) async {
+    final v = player;
+    if (v == null) return;
+    reviewing = c;
+    try {
+      await v.seekTo(Duration(milliseconds: (c['startTime'] * 1000).round()));
+      if (!mounted) return;
+      await showDialog<void>(
+        context: context,
+        builder: (ctx) => Dialog(
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                preview(c, v),
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx),
+                  child: const Text('Close preview'),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    } finally {
+      reviewing = null;
+      await v.pause();
+    }
+  }
+
   Future<void> export() async {
+    if (overlaps(chosen))
+      throw Exception(
+        'Selected clips overlap. Adjust the timing or deselect a clip.',
+      );
     if (source == null ||
         chosen.isEmpty ||
         chosen.any(
@@ -291,6 +382,7 @@ class _StudioState extends State<Studio> {
     List<String> options,
     ValueChanged<String> change,
   ) => DropdownButtonFormField<String>(
+    key: ValueKey(label),
     initialValue: value,
     decoration: InputDecoration(labelText: label),
     items: [
@@ -353,8 +445,50 @@ class _StudioState extends State<Studio> {
     attach(),
     input('url', 'YouTube link (optional)'),
     input('transcript', 'Transcript or timed captions', lines: 5),
+    if (source != null)
+      SwitchListTile(
+        contentPadding: EdgeInsets.zero,
+        title: const Text('Use cloud transcription'),
+        subtitle: const Text(
+          'With no captions or link, send audio to the studio and speech provider in 90-second parts.',
+        ),
+        value: cloud,
+        onChanged: (v) => setState(() => cloud = v),
+      ),
     const Text(
-      'Paste at least three sentences for local video. YouTube links can use public captions. Video stays on your phone. Text and profile go to the analysis service.',
+      'Video stays on your phone. Analysis uses your transcript, ministry profile and available volume levels. YouTube links use public captions.',
+    ),
+    title('Clip selection'),
+    menu('Method', method, [
+      'AI clipping',
+      'Basic sentence cuts',
+    ], (v) => setState(() => method = v)),
+    if (method == 'AI clipping')
+      menu(
+        'Clip length',
+        length,
+        lengths.keys.toList(),
+        (v) => setState(() => length = v),
+      ),
+    menu(
+      'Maximum clips',
+      count,
+      List.generate(8, (i) => '${i + 1}'),
+      (v) => setState(() => count = v),
+    ),
+    if (method == 'AI clipping')
+      TextField(
+        controller: fields['focus'],
+        maxLength: 240,
+        decoration: const InputDecoration(
+          labelText: 'Focus (optional)',
+          hintText: 'Hope in difficult times',
+        ),
+      ),
+    Text(
+      method == 'AI clipping'
+          ? 'Gemini looks for complete ideas. Scores of 70 or more are recommended. Scores from 55 to 69 need review.'
+          : 'Basic mode uses sentence boundaries without AI scores. Include at least three thoughts.',
     ),
     button(
       'Find peak moments',
@@ -378,17 +512,13 @@ class _StudioState extends State<Studio> {
         chosen.length == clips.length ? 'Clear selection' : 'Select all',
       ),
     ),
+    attach(),
     for (final c in clips)
-      Card(
-        color: Colors.white,
-        child: CheckboxListTile(
-          value: c['selected'],
-          onChanged: (v) => modify(c, 'selected', v!),
-          title: Text(c['topic']),
-          subtitle: Text(
-            "${stamp(c['startTime'])} – ${stamp(c['endTime'])}\n${c['scriptureRef']}\n${c['whyItWorks']}",
-          ),
-        ),
+      MomentCard(
+        clip: c,
+        words: project!['words'],
+        toggle: (v) => modify(c, 'selected', v),
+        watch: player == null ? null : () => watch(c),
       ),
     button(
       'Edit selected (${chosen.length})',
@@ -508,9 +638,13 @@ class _StudioState extends State<Studio> {
             for (final d in [-5, 5])
               TextButton(
                 onPressed: () {
-                  final value = ((c[k] as num) + d).clamp(
-                    0,
-                    duration > 0 ? duration : 28800,
+                  final value = snap(
+                    project!['words'],
+                    k,
+                    ((c[k] as num) + d).clamp(
+                      0,
+                      duration > 0 ? duration : 28800,
+                    ),
                   );
                   if (k == 'startTime'
                       ? value < c['endTime']
@@ -523,6 +657,9 @@ class _StudioState extends State<Studio> {
               ),
           ],
         ),
+      const Text(
+        'Changes snap to the nearest word. Recheck the hook and SEO after trimming.',
+      ),
       Text(c['dramatizedLabel']),
       TextFormField(
         initialValue: c['hookText'],
@@ -652,6 +789,10 @@ class _StudioState extends State<Studio> {
                             Icons.movie_creation_outlined,
                             () => run('Preparing', export),
                           ),
+                          if (files.isNotEmpty)
+                            const Text(
+                              'MP4 dimensions and duration verified. Tap a file to share or save.',
+                            ),
                           for (final f in files)
                             ListTile(
                               title: Text(f.uri.pathSegments.last),

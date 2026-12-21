@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:typed_data';
 import 'package:http/http.dart' as http;
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:uuid/uuid.dart';
@@ -23,6 +24,24 @@ class StudioApi {
                 ? client.get(uri, headers: headers)
                 : client.post(uri, headers: headers, body: jsonEncode(body)))
             .timeout(const Duration(seconds: 100));
+    return decode(response);
+  }
+
+  Future<Data> transcribe(Uint8List bytes, String language) async {
+    final uri = Uri.parse(
+      '$origin/api/transcribe',
+    ).replace(queryParameters: {'language': language});
+    final response = await client
+        .post(
+          uri,
+          body: bytes,
+          headers: {'Content-Type': 'application/octet-stream'},
+        )
+        .timeout(const Duration(seconds: 100));
+    return decode(response) as Data;
+  }
+
+  dynamic decode(http.Response response) {
     dynamic value;
     try {
       value = jsonDecode(utf8.decode(response.bodyBytes));
