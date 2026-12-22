@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { assGenerator, stamp } from "./assGenerator";
+import { assGenerator, stamp, captionText } from "./assGenerator";
 const make = (endTime = 15) =>
   assGenerator(
     [
@@ -27,4 +27,27 @@ test("Telugu UTF-8 and inert override syntax", () =>
 test("3 second fade capped by duration", () => {
   assert.ok(make().includes("0:00:03.00,Hook,,0,0,0,,{\\fad(150,300)}Faith"));
   assert.ok(make(11).includes("0:00:01.00,Hook"));
+});
+
+test("explicit script fonts in mixed hooks and captions keep joined letters intact", () => {
+  for (const [text, font] of [
+    ["దేవుడు", "Ramabhadra"],
+    ["प्रेम", "Noto Sans Devanagari"],
+    ["அன்பு", "Noto Sans Tamil"],
+    ["ദൈവം", "Noto Sans Malayalam"],
+  ]) {
+    const token = "{\\fn" + font + "}" + text + "{\\fnMontserrat}";
+    assert.equal(
+      captionText("Faith " + text + " today", "Montserrat"),
+      "Faith " + token + " today",
+    );
+    const ass = assGenerator([{ start: 1, end: 2, text }], {
+      startTime: 0,
+      endTime: 4,
+      hookText: text,
+      style: "clean_box",
+      watermarkLogo: false,
+    });
+    assert.equal(ass.split(token).length, 3);
+  }
 });
