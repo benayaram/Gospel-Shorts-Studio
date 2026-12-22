@@ -13,6 +13,9 @@ body {
   font:
     14px/1.55 Inter,
     Ramabhadra,
+    "Noto Sans Devanagari",
+    "Noto Sans Tamil",
+    "Noto Sans Malayalam",
     sans-serif;
 }
 main,
@@ -43,7 +46,9 @@ summary {
 h1,
 h2,
 h3 {
-  font-family: Montserrat, Ramabhadra, sans-serif;
+  font-family:
+    Montserrat, Ramabhadra, "Noto Sans Devanagari", "Noto Sans Tamil",
+    "Noto Sans Malayalam", sans-serif;
   font-weight: 700;
   line-height: 1.25;
 }
@@ -376,7 +381,9 @@ footer {
   background: #071330bd;
 }
 .preview .telugu_display {
-  font-family: Ramabhadra;
+  font-family:
+    Ramabhadra, "Noto Sans Devanagari", "Noto Sans Tamil",
+    "Noto Sans Malayalam", sans-serif;
 }
 @media (max-width: 860px) {
   .grid2 {
@@ -492,4 +499,25 @@ footer {
 .track div {
   background: var(--blue);
   height: 100%;
+}
+
+@font-face {
+  font-family: "Noto Sans Devanagari";
+  src: url("/fonts/notosansdevanagari.ttf") format("truetype");
+  font-weight: 100 900;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Noto Sans Tamil";
+  src: url("/fonts/notosanstamil.ttf") format("truetype");
+  font-weight: 100 900;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Noto Sans Malayalam";
+  src: url("/fonts/notosansmalayalam.ttf") format("truetype");
+  font-weight: 100 900;
+  font-display: swap;
 }

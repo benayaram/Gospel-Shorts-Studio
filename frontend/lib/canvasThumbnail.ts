@@ -24,8 +24,9 @@ export async function canvasThumbnail(c: ViralReelConfig, url?: string) {
     ctx.fillRect(0, 0, w, h);
     ctx.textAlign = "center";
     ctx.fillStyle = "white";
-    await document.fonts.ready;
-    ctx.font = "700 62px Montserrat, Ramabhadra, sans-serif";
+    ctx.font =
+      '700 62px Montserrat, Ramabhadra, "Noto Sans Devanagari", "Noto Sans Tamil", "Noto Sans Malayalam", sans-serif';
+    await document.fonts.load(ctx.font, c.hookText);
     const lines = [""];
     for (const word of c.hookText.split(/\s+/)) {
       if (

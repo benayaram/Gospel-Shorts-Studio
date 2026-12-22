@@ -25,6 +25,27 @@ function safe(text: string) {
     .replaceAll("}", "｝")
     .replace(/[\r\n]/g, " ");
 }
+// The wasm build has no system font fallback. Pick the embedded family for
+// each script run, including joiners, and restore the preset for Latin text.
+export function captionText(text: string, base: string) {
+  return safe(text).replace(
+    /[\u0900-\u097f][\u0900-\u097f\u200c\u200d]*|[\u0b80-\u0bff][\u0b80-\u0bff\u200c\u200d]*|[\u0c00-\u0c7f][\u0c00-\u0c7f\u200c\u200d]*|[\u0d00-\u0d7f][\u0d00-\u0d7f\u200c\u200d]*/gu,
+    (run) => {
+      const code = run.charCodeAt(0);
+      const family =
+        code < 0xb80
+          ? "Noto Sans Devanagari"
+          : code < 0xc00
+            ? "Noto Sans Tamil"
+            : code < 0xd00
+              ? "Ramabhadra"
+              : "Noto Sans Malayalam";
+      return family === base
+        ? run
+        : "{\\fn" + family + "}" + run + "{\\fn" + base + "}";
+    },
+  );
+}
 type Settings = Pick<
   ViralReelConfig,
   "startTime" | "endTime" | "hookText" | "style" | "watermarkLogo"
@@ -64,7 +85,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
     0,
     Math.min(3, end - start),
     "Hook",
-    String.raw`{\fad(150,300)}` + safe(c.hookText),
+    String.raw`{\fad(150,300)}` + captionText(c.hookText, font),
   );
   if (c.watermarkLogo) event(0, end - start, "Mark", "@holyword");
   for (const w of words)
@@ -73,7 +94,8 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
         Math.max(0, w.start - start),
         Math.min(end, w.end) - start,
         "Caption",
-        String.raw`{\fscx85\fscy85\t(0,90,\fscx100\fscy100)}` + safe(w.text),
+        String.raw`{\fscx85\fscy85\t(0,90,\fscx100\fscy100)}` +
+          captionText(w.text, font),
       );
   return lines.join("\n") + "\n";
 }
