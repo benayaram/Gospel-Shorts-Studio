@@ -9,6 +9,13 @@ import 'api.dart';
 import 'clipping.dart';
 import 'package:ffmpeg_kit_flutter_new/ffprobe_kit.dart';
 
+const captionFonts = [
+  'Ramabhadra',
+  'Noto Sans Devanagari',
+  'Noto Sans Tamil',
+  'Noto Sans Malayalam',
+];
+
 String stamp(num t) {
   final n = (t.clamp(0, 28800) * 100).round();
   String two(int v) => v.toString().padLeft(2, '0');
@@ -16,6 +23,26 @@ String stamp(num t) {
 }
 
 String safe(String s) => s.replaceAll(RegExp(r'[{}\\\r\n]'), ' ');
+// Select the installed family per script run because the renderer may have
+// no system fallback for the language of the sermon.
+final scriptRuns = RegExp(
+  r'[\u0900-\u097f][\u0900-\u097f\u200c\u200d]*|[\u0b80-\u0bff][\u0b80-\u0bff\u200c\u200d]*|[\u0c00-\u0c7f][\u0c00-\u0c7f\u200c\u200d]*|[\u0d00-\u0d7f][\u0d00-\u0d7f\u200c\u200d]*',
+  unicode: true,
+);
+String captionText(String text, String base) =>
+    safe(text).replaceAllMapped(scriptRuns, (match) {
+      final run = match.group(0)!;
+      final code = run.codeUnitAt(0);
+      final family = code < 0xb80
+          ? 'Noto Sans Devanagari'
+          : code < 0xc00
+          ? 'Noto Sans Tamil'
+          : code < 0xd00
+          ? 'Ramabhadra'
+          : 'Noto Sans Malayalam';
+      return base == family ? run : '{\\fn$family}$run{\\fn$base}';
+    });
+
 String subtitles(Data c, List words) {
   final num a = c['startTime'], b = c['endTime'];
   final box = c['style'] == 'clean_box';
@@ -38,7 +65,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     0,
     (b - a).clamp(0, 3),
     'Hook',
-    r'{\fad(150,300)}' + safe(c['hookText']),
+    r'{\fad(150,300)}' + captionText(c['hookText'], font),
   );
   if (c['watermarkLogo'])
     line(0, b - a, 'Main', r'{\an9\pos(680,44)\fs26\c&HFFFFFF&}@holyword');
@@ -48,7 +75,8 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         w['start'] - a,
         (w['end'] as num).clamp(a, b) - a,
         'Main',
-        r'{\fscx85\fscy85\t(0,90,\fscx100\fscy100)}' + safe(w['text']),
+        r'{\fscx85\fscy85\t(0,90,\fscx100\fscy100)}' +
+            captionText(w['text'], font),
       );
   }
   return out.toString();
@@ -161,6 +189,7 @@ Future<Uint8List> cover(Data c, [String? url]) async {
           text: s,
           style: TextStyle(
             fontFamily: 'Montserrat',
+            fontFamilyFallback: captionFonts,
             fontWeight: FontWeight.bold,
             fontSize: size,
             color: color,

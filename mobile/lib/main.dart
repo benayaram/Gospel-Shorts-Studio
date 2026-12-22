@@ -661,6 +661,21 @@ class _StudioState extends State<Studio> {
                         child: VideoPlayer(v),
                       ),
                     ),
+                    if (c['watermarkLogo'] == true)
+                      const Positioned(
+                        top: 10,
+                        right: 12,
+                        child: Text(
+                          '@holyword',
+                          style: TextStyle(
+                            fontSize: 10,
+                            color: Colors.white,
+                            shadows: [
+                              Shadow(blurRadius: 3, color: Colors.black),
+                            ],
+                          ),
+                        ),
+                      ),
                     if (t < c['startTime'] + 3)
                       Positioned(
                         top: 36,
@@ -670,6 +685,8 @@ class _StudioState extends State<Studio> {
                           c['hookText'],
                           textAlign: TextAlign.center,
                           style: const TextStyle(
+                            fontFamily: 'Montserrat',
+                            fontFamilyFallback: captionFonts,
                             color: Colors.white,
                             backgroundColor: Colors.black87,
                           ),
@@ -684,6 +701,10 @@ class _StudioState extends State<Studio> {
                           word['text'],
                           textAlign: TextAlign.center,
                           style: TextStyle(
+                            fontFamily: c['style'] == 'telugu_display'
+                                ? 'Ramabhadra'
+                                : 'Montserrat',
+                            fontFamilyFallback: captionFonts,
                             fontSize: 20,
                             backgroundColor: Colors.black87,
                             color: c['style'] == 'clean_box'

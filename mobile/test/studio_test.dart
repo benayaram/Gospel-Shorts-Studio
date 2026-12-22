@@ -22,6 +22,19 @@ void main() {
     expect(ass, contains('నమ్మకం'));
     expect(ass, isNot(contains('outside')));
   });
+  test('assigns explicit fonts to multilingual caption runs', () {
+    for (final entry in {
+      'देव': 'Noto Sans Devanagari',
+      'தெய்வம்': 'Noto Sans Tamil',
+      'దేవుడు': 'Ramabhadra',
+      'ദൈവം': 'Noto Sans Malayalam',
+    }.entries) {
+      expect(
+        captionText('Faith ${entry.key}', 'Montserrat'),
+        'Faith {\\fn${entry.value}}${entry.key}{\\fnMontserrat}',
+      );
+    }
+  });
   testWidgets('studio opens to ministry setup', (tester) async {
     app.main();
     await tester.pumpAndSettle();

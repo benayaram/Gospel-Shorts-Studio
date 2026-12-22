@@ -29,3 +29,15 @@ flutter:
       fonts:
         - asset: assets/Montserrat-Bold.ttf
           weight: 700
+    - family: Ramabhadra
+      fonts:
+        - asset: assets/Ramabhadra.ttf
+    - family: Noto Sans Devanagari
+      fonts:
+        - asset: assets/notosansdevanagari.ttf
+    - family: Noto Sans Tamil
+      fonts:
+        - asset: assets/notosanstamil.ttf
+    - family: Noto Sans Malayalam
+      fonts:
+        - asset: assets/notosansmalayalam.ttf
